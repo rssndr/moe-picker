@@ -1,0 +1,114 @@
+"""CLI orchestration tests: fit-only end-to-end with a synthetic model.
+
+Bench-loop behavior is covered by tests.test_bench (mocked server); here we
+verify cli wiring: arg parsing, run header + candidate records, report
+invocation, and error paths. load_model / engine commit / machine snapshot
+are mocked; placement and report run for real.
+"""
+
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+from moe_pick import cli
+
+
+def _synthetic_model() -> dict:
+    """A small qwen3moe-like model dict per V0-BUILD.md Interface 1.
+
+    head_count=32, head_count_kv=8, head_dim=128, embd=4096; attn_k/v
+    weights are [in=4096, out=1024] so out/head_count_kv = 128 = head_dim
+    (satisfies the placement head_dim cross-check). GGUF dims convention:
+    ne[0] = in features (fastest-varying).
+    """
+    tensors = [{"name": "token_embd.weight", "layer": None, "group": "embd",
+                "ggml_type": "q4_0", "ggml_type_id": 2, "dims": [4096, 32000],
+                "nelements": 4096 * 32000, "n_bytes": 4096 * 32000 // 32 * 18,
+                "shard": 0}]
+    for layer in range(4):
+        tensors += [
+            {"name": f"blk.{layer}.attn_q.weight", "layer": layer, "group": "attn",
+             "ggml_type": "q4_0", "ggml_type_id": 2, "dims": [4096, 4096],
+             "nelements": 4096 * 4096, "n_bytes": 4096 * 4096 // 32 * 18, "shard": 0},
+            {"name": f"blk.{layer}.attn_k.weight", "layer": layer, "group": "attn",
+             "ggml_type": "q4_0", "ggml_type_id": 2, "dims": [4096, 1024],
+             "nelements": 4096 * 1024, "n_bytes": 4096 * 1024 // 32 * 18, "shard": 0},
+            {"name": f"blk.{layer}.attn_v.weight", "layer": layer, "group": "attn",
+             "ggml_type": "q4_0", "ggml_type_id": 2, "dims": [4096, 1024],
+             "nelements": 4096 * 1024, "n_bytes": 4096 * 1024 // 32 * 18, "shard": 0},
+            {"name": f"blk.{layer}.ffn_gate_exps.weight", "layer": layer, "group": "expert",
+             "ggml_type": "q4_0", "ggml_type_id": 2, "dims": [4096, 512, 8],
+             "nelements": 4096 * 512 * 8, "n_bytes": 4096 * 512 * 8 // 32 * 18, "shard": 0},
+        ]
+    return {
+        "path": "/fake/model.gguf", "shards": ["/fake/model.gguf"],
+        "identity": {"algo": "sha256", "shard_sha256": ["0" * 64],
+                     "combined_sha256": "1" * 64},
+        "size_bytes": 10**9, "architecture": "qwen3moe", "metadata": {},
+        "block_count": 4, "expert_count": 8, "expert_used_count": 2,
+        "expert_feed_forward_length": 512,
+        "expert_shared_feed_forward_length": 0, "expert_latent_length": None,
+        "context_length": 32768, "embedding_length": 4096,
+        "head_count": 32, "head_count_kv": 8, "head_dim": 128,
+        "next_predict_count": 0, "tensors": tensors,
+    }
+
+
+class TestCliFitOnly(unittest.TestCase):
+    def _run(self, extra_args, model=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "8192",
+                "--ctx", "4096", "--ub", "1024 2048", "--kv", "q8_0",
+                "--out-dir", tmp.name, "--fit-only"] + extra_args
+        with mock.patch.object(cli, "load_model",
+                               return_value=model or _synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None):
+            rc = cli.main(argv)
+        return rc, tmp.name
+
+    def test_fit_only_end_to_end(self):
+        rc, out_dir = self._run([])
+        self.assertEqual(rc, 0)
+        results = os.path.join(out_dir, "results.jsonl")
+        with open(results) as f:
+            records = [json.loads(line) for line in f if line.strip()]
+        kinds = [r["kind"] for r in records]
+        self.assertEqual(kinds[0], "run")
+        self.assertEqual(kinds.count("candidate"), 4 * 2 * 1)  # 5 k values x 2 ub x 1 kv... see below
+        header = records[0]
+        self.assertEqual(header["engine"]["commit"], "abc123")
+        self.assertEqual(header["nkvo"], False)
+        self.assertEqual(header["port"], 8181)
+        report = os.path.join(out_dir, "report.md")
+        self.assertTrue(os.path.isfile(report))
+        with open(report) as f:
+            text = f.read()
+        self.assertIn("Pareto front", text)
+        self.assertIn("guess", text)  # default objective labelled
+
+    def test_nkvo_recorded_in_header(self):
+        rc, out_dir = self._run(["--nkvo"])
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["nkvo"], True)
+
+    def test_ingest_failure_returns_2(self):
+        from moe_pick.gguf import ModelError
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.object(cli, "load_model",
+                               side_effect=ModelError("unknown arch")), \
+             mock.patch.object(cli, "_engine_commit", return_value=None), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None):
+            rc = cli.main(["--model", "/fake/x.gguf", "--vram-cap", "8192",
+                           "--ctx", "4096", "--out-dir", tmp.name, "--fit-only"])
+        self.assertEqual(rc, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

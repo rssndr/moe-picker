@@ -1,0 +1,178 @@
+"""CLI orchestration for moe-picker v0 — see V0-BUILD.md "Integration".
+
+Flow: load_model → enumerate_candidates → write run header + candidate
+records → make_order → execute plan as battery visits (one run_candidate
+call per visit; cli fills "order") → write_report.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+from .gguf import load_model, ModelError
+from .placement import enumerate_candidates, PlacementError
+from .bench import Server, ClockSampler, make_order, run_candidate, BenchError
+from .report import write_report, ReportError
+
+OBJECTIVES = ("decode", "balanced", "prefill", "load")
+
+
+def _engine_commit(engine_bin: str):
+    """git commit of the repo containing the engine binary, else None."""
+    path = engine_bin if os.path.isdir(engine_bin) else os.path.dirname(os.path.abspath(engine_bin))
+    try:
+        rev = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"],
+                             capture_output=True, text=True, timeout=10)
+        if rev.returncode == 0:
+            return rev.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def _machine_snapshot(hwprobe_bin: str | None = None):
+    """hwprobe --json output if a hwprobe binary is found, else None."""
+    candidates = [hwprobe_bin, shutil.which("hwprobe"),
+                  os.path.expanduser("~/projects/hwprobe/target/release/hwprobe"),
+                  os.path.expanduser("~/projects/hwprobe/target/debug/hwprobe")]
+    for binary in candidates:
+        if binary and os.path.isfile(binary):
+            try:
+                res = subprocess.run([binary, "--json"], capture_output=True,
+                                     text=True, timeout=30)
+                if res.returncode == 0:
+                    return json.loads(res.stdout)
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                continue
+    return None
+
+
+def _error_record(cid: int, order: int, msg: str) -> dict:
+    return {"kind": "measure", "candidate_id": cid, "order": order,
+            "phase": "load", "run": 0, "ttft_ms": None, "decode_tps": None,
+            "prefill_tps": None, "load_s": None, "vram_peak_mb": None,
+            "clock_avg_mhz": None, "throttle": None, "error": msg}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="moe-pick",
+        description="Recommend llama.cpp flags for an MoE GGUF under a VRAM cap (v0).")
+    p.add_argument("--model", required=True, help="path to the GGUF (shard 1 for split models)")
+    p.add_argument("--vram-cap", type=int, required=True, help="VRAM cap in MB")
+    p.add_argument("--ctx", type=int, required=True, help="context length (-c)")
+    p.add_argument("--engine-bin", default="llama-server",
+                   help="llama-server binary or the dir containing it")
+    p.add_argument("--ub", default="1024 2048 4096", help="space-separated ub grid")
+    p.add_argument("--kv", default="q8_0", help="space-separated KV type grid")
+    p.add_argument("--runs", type=int, default=3, help="measured runs per battery visit")
+    p.add_argument("--cooldown", type=float, default=20, help="seconds between requests")
+    p.add_argument("--nkvo", action="store_true", help="keep KV cache on CPU (-nkvo)")
+    p.add_argument("--port", type=int, default=8181)
+    p.add_argument("--objective", default="decode", choices=OBJECTIVES)
+    p.add_argument("--margin-mb", type=int, default=512, help="VRAM safety margin (incl. compute buf)")
+    p.add_argument("--order", default="interleaved",
+                   choices=("interleaved", "sequential", "random"))
+    p.add_argument("--rounds", type=int, default=2, help="battery visits per candidate")
+    p.add_argument("--limit", type=int, default=None,
+                   help="benchmark at most N feasible candidates (smoke tests)")
+    p.add_argument("--prefill-file", default=None,
+                   help="text file for the long-prompt prefill probe (enables phase=prefill records)")
+    p.add_argument("--hwprobe-bin", default=None, help="hwprobe binary for the machine snapshot")
+    p.add_argument("--out-dir", default=None, help="output dir (default run-<timestamp>)")
+    p.add_argument("--json", default=None, help="results.jsonl path (default <out-dir>/results.jsonl)")
+    p.add_argument("--fit-only", action="store_true",
+                   help="enumerate the frontier and write the report without benchmarking")
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    out_dir = args.out_dir or f"run-{time.strftime('%Y%m%d-%H%M%S')}"
+    logs_dir = os.path.join(out_dir, "logs")
+    os.makedirs(logs_dir, exist_ok=True)
+    results_path = args.json or os.path.join(out_dir, "results.jsonl")
+
+    try:
+        model = load_model(args.model)
+    except (ModelError, FileNotFoundError) as e:
+        print(f"moe-pick: ingest failed: {e}", file=sys.stderr)
+        return 2
+
+    ub_grid = [int(x) for x in args.ub.split()]
+    kv_grid = args.kv.split()
+    try:
+        candidates = enumerate_candidates(
+            model, vram_cap_mb=args.vram_cap, ctx=args.ctx,
+            ub_grid=ub_grid, kv_grid=kv_grid,
+            nkvo=args.nkvo, margin_mb=args.margin_mb)
+    except PlacementError as e:
+        print(f"moe-pick: placement failed: {e}", file=sys.stderr)
+        return 2
+
+    run_header = {
+        "kind": "run", "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "model": {"path": model["path"], "identity": model["identity"],
+                  "architecture": model["architecture"]},
+        "engine": {"bin": args.engine_bin, "commit": _engine_commit(args.engine_bin)},
+        "machine": {"hwprobe": _machine_snapshot(args.hwprobe_bin)},
+        "objective": args.objective, "ctx": args.ctx,
+        "vram_cap_mb": args.vram_cap, "nkvo": args.nkvo, "port": args.port,
+        "runs": args.runs, "cooldown_s": args.cooldown,
+        "ub_grid": ub_grid, "kv_grid": kv_grid,
+    }
+    with open(results_path, "w", encoding="utf-8") as f:
+        f.write(json.dumps(run_header) + "\n")
+        for c in candidates:
+            rec = dict(c)
+            rec["kind"] = "candidate"
+            f.write(json.dumps(rec) + "\n")
+
+    feasible = [c for c in candidates if c["fits"]]
+    print(f"moe-pick: {len(feasible)}/{len(candidates)} candidates fit under "
+          f"{args.vram_cap} MB VRAM cap", file=sys.stderr)
+
+    if not args.fit_only and feasible:
+        if args.limit is not None:
+            feasible = feasible[: args.limit]
+        prefill_prompt = None
+        if args.prefill_file:
+            with open(args.prefill_file, encoding="utf-8") as f:
+                prefill_prompt = f.read()
+        base_flags = ["-c", str(args.ctx), "-np", "1"] + (["-nkvo"] if args.nkvo else [])
+        by_id = {c["id"]: c for c in candidates}
+        plan = make_order([c["id"] for c in feasible], strategy=args.order,
+                          rounds=args.rounds)
+        with open(results_path, "a", encoding="utf-8") as f:
+            for order, cid in enumerate(plan):
+                cand = dict(by_id[cid])
+                cand["log_path"] = os.path.join(
+                    logs_dir, f"candidate-{cid}-visit-{order}.log")
+                server = Server(args.engine_bin, model["path"], port=args.port,
+                                base_flags=base_flags)
+                try:
+                    records = run_candidate(
+                        server, cand, runs=args.runs, cooldown_s=args.cooldown,
+                        clock_sampler=ClockSampler(), prefill_prompt=prefill_prompt)
+                except BenchError as e:
+                    records = [_error_record(cid, order, str(e))]
+                for rec in records:
+                    rec["order"] = order
+                    f.write(json.dumps(rec) + "\n")
+                f.flush()
+                print(f"moe-pick: visit {order + 1}/{len(plan)} "
+                      f"(candidate {cid}) done", file=sys.stderr)
+
+    try:
+        front = write_report(results_path, os.path.join(out_dir, "report.md"),
+                             args.objective)
+    except ReportError as e:
+        print(f"moe-pick: report failed: {e}", file=sys.stderr)
+        return 2
+    print(f"moe-pick: report at {os.path.join(out_dir, 'report.md')}; "
+          f"Pareto front: {front}", file=sys.stderr)
+    return 0
