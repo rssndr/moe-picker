@@ -61,6 +61,37 @@ COMPLETION_RESPONSE = {
     },
 }
 
+# Long-prompt prefill probe response (n_predict=1): ~15k-token prompt processed
+# in 1 s, single free token (predicted_per_second = 0, predicted_ms ~ 1 ms).
+PREFILL_RESPONSE = {
+    "index": 0,
+    "content": " done",
+    "tokens": [4],
+    "id_slot": 0,
+    "stop": True,
+    "model": "test-model",
+    "tokens_predicted": 1,
+    "tokens_evaluated": 15000,
+    "generation_settings": {"n_predict": 1, "temperature": 0},
+    "prompt": "long prefill prompt ...",
+    "has_new_line": False,
+    "truncated": False,
+    "stop_type": "EOS",
+    "stopping_word": "",
+    "tokens_cached": 0,
+    "timings": {
+        "cache_n": 0,
+        "prompt_n": 15000,
+        "prompt_ms": 1000.0,
+        "prompt_per_token_ms": 0.0666666667,
+        "prompt_per_second": 15000.0,
+        "predicted_n": 1,
+        "predicted_ms": 1.0,
+        "predicted_per_token_ms": 0.0,
+        "predicted_per_second": 0.0,
+    },
+}
+
 # OAI-compat POST /v1/completions response (server-task.cpp:395-413): same
 # top-level "timings", plus choices/usage.
 OAI_COMPLETION_RESPONSE = {
@@ -279,7 +310,8 @@ class TestServerHTTP(unittest.TestCase):
         self.assertEqual(req.full_url, "http://127.0.0.1:8181/completion")
         self.assertEqual(json.loads(req.data.decode()),
                          {"prompt": "hello world", "n_predict": 32,
-                          "cache_prompt": False, "temperature": 0})
+                          "cache_prompt": False, "temperature": 0,
+                          "ignore_eos": True})
 
     def test_complete_http_error_raises_bench_error(self):
         import io
@@ -454,6 +486,46 @@ class TestRunCandidate(unittest.TestCase):
         self.assertEqual(self.sleep_mock.call_count, 3)
         for call in self.sleep_mock.call_args_list:
             self.assertEqual(call.args, (7.5,))
+
+    def test_prefill_probe_emitted_when_set(self):
+        server = mock_server()
+        server.complete.side_effect = [
+            COMPLETION_RESPONSE,  # warmup
+            PREFILL_RESPONSE,     # prefill probe (n_predict=1)
+            COMPLETION_RESPONSE,  # run 1
+            COMPLETION_RESPONSE,  # run 2
+        ]
+        long_prompt = "long prefill prompt " * 100
+        records = run_candidate(server, {"id": 9, "flags": []}, runs=2,
+                                cooldown_s=5, prefill_prompt=long_prompt)
+        self.assertEqual([r["phase"] for r in records],
+                         ["load", "warmup", "prefill", "run", "run"])
+        probe = records[2]
+        self.assertEqual(probe["run"], 0)
+        self.assertEqual(probe["prefill_tps"], 15000.0)  # server prompt_per_second
+        self.assertEqual(probe["ttft_ms"], 999.0)  # 1000 ms wall - 1 ms gen
+        self.assertIsNone(probe["decode_tps"])  # n_predict=1: no decode phase
+        self.assertIsNone(probe["load_s"])
+        self.assertIsNone(probe["error"])
+        # the probe request went out with the long prompt and n_predict=1
+        probe_call = server.complete.call_args_list[1]
+        self.assertEqual(probe_call.args[0], long_prompt)
+        self.assertEqual(probe_call.kwargs["n_predict"], 1)
+        self.assertEqual(server.complete.call_count, 4)  # warmup+probe+2 runs
+        # cooldown applies around the probe like any other request:
+        # 4 requests -> 3 gaps
+        self.assertEqual(self.sleep_mock.call_count, 3)
+        for call in self.sleep_mock.call_args_list:
+            self.assertEqual(call.args, (5,))
+
+    def test_prefill_probe_absent_when_none(self):
+        server = mock_server()
+        records = run_candidate(server, {"id": 10, "flags": []}, runs=1,
+                                cooldown_s=0)
+        self.assertEqual([r["phase"] for r in records],
+                         ["load", "warmup", "run"])
+        self.assertNotIn("prefill", [r["phase"] for r in records])
+        self.assertEqual(server.complete.call_count, 2)  # warmup + 1 run
 
     def test_clock_sampler_attached_to_run_records(self):
         server = mock_server()

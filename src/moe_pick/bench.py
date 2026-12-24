@@ -182,13 +182,16 @@ class Server:
                  timeout_s: float = 3600.0) -> dict:
         """POST /completion with a fixed bench payload; return the parsed JSON.
 
-        Payload mirrors the verified prior-art shape:
-        {"prompt", "n_predict", "cache_prompt": false, "temperature": 0}.
-        The response carries the server "timings" object (see module docstring).
-        Raises BenchError on HTTP/JSON failure.
+        Payload mirrors the verified prior-art shape (ctx256k-sweep.sh):
+        {"prompt", "n_predict", "cache_prompt": false, "temperature": 0,
+        "ignore_eos": true}. ignore_eos keeps generation length uniform across
+        candidates (an early EOS would otherwise make cross-candidate decode
+        comparisons noisy). The response carries the server "timings" object
+        (see module docstring). Raises BenchError on HTTP/JSON failure.
         """
         payload = {"prompt": prompt, "n_predict": n_predict,
-                   "cache_prompt": False, "temperature": 0}
+                   "cache_prompt": False, "temperature": 0,
+                   "ignore_eos": True}
         req = urllib.request.Request(
             self._url("/completion"), data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json"})
@@ -421,19 +424,36 @@ def _measure_record(candidate_id: int, phase: str, run: int) -> dict:
 
 
 def run_candidate(server: Server, candidate: dict, *, runs: int,
-                  cooldown_s: float,
-                  clock_sampler: ClockSampler | None = None) -> list[dict]:
-    """Load + warmup (discarded) + N measured runs for one candidate.
+                  cooldown_s: float, clock_sampler: ClockSampler | None = None,
+                  prefill_prompt: str | None = None) -> list[dict]:
+    """One benchmark "battery" for one candidate: load + warmup + optional
+    prefill probe + N measured runs; returns Interface 3 measure records.
 
-    Emits Interface 3 measure records:
-      - one phase="load" record carrying load_s (seconds from server spawn to
-        /health answering 200, measured by Server.start);
-      - one phase="run" record per measured run (run = 1..runs), plus one
-        phase="warmup" record (run = 0) whose metrics are recorded but excluded
-        from aggregation by phase (Task D aggregates phase=="run" only);
-      - cooldown_s is slept between consecutive completion requests (after the
-        warmup and between measured runs: `runs` sleeps in total); no sleep
-        after the final run.
+    INTEGRATION CONTRACT: the cli calls run_candidate ONCE per visit of the
+    executed plan (one battery = one server start, warmup, optional prefill
+    probe, N runs) and fills the "order" field on each returned record from
+    the make_order plan position (run_candidate itself does not know the
+    plan position, so "order" is None in every record it returns).
+
+    Record sequence emitted: one phase="load" record (run=0, carries load_s =
+    seconds from server spawn to /health answering 200), one phase="warmup"
+    record (run=0, metrics recorded but excluded from aggregation by phase),
+    optionally one phase="prefill" record (run=0, see below), then one
+    phase="run" record per measured run (run = 1..runs). cooldown_s is slept
+    between consecutive completion requests (after the warmup, around the
+    probe if present, and between measured runs; no sleep after the final
+    run).
+
+    Prefill probe (V0-BUILD r3): when prefill_prompt is set, after the warmup
+    issue ONE long-prompt /completion request with n_predict=1 (the spec's
+    ~15k-token prefill measurement — the short-prompt prefill_tps on run
+    records is NOT a substitute) and emit a phase="prefill" record carrying
+    prefill_tps (server timings prompt_per_second) and ttft_ms (the same
+    wall-minus-predicted_ms proxy as run records). decode_tps is null on
+    prefill records: with n_predict=1 the single token is free (it comes from
+    the last prompt batch's logits), so there is no decode phase to measure.
+    The clock sampler is not attached to the probe record. When prefill_prompt
+    is None no prefill record is emitted.
 
     Metric derivation (documented choice):
       - prefill_tps / decode_tps come from the server "timings" object via
@@ -450,17 +470,16 @@ def run_candidate(server: Server, candidate: dict, *, runs: int,
       - vram_peak_mb / clock_avg_mhz / throttle come from clock_sampler (if
         given) around each measured run; when nvidia-smi is unavailable they
         are null and the record carries a "clock_note" with the reason.
-      - "order" is None; the caller fills it from the executed plan.
 
     Optional candidate keys: "prompt" and "n_predict" override BENCH_PROMPT /
     BENCH_N_PREDICT; "log_path" overrides the default per-candidate server log
     path (<cwd>/bench-candidate-<id>.server.log).
 
     A server start failure is recorded as a single phase="load" record with
-    load_s=null and error set (Server.start has already cleaned up); per-run
-    failures (HTTP error, missing timings) set error on that run's record and
-    the remaining runs are still attempted. server.stop() is always called
-    after a successful start.
+    load_s=null and error set (Server.start has already cleaned up); per-request
+    failures (HTTP error, missing timings) set error on that request's record
+    and the remaining requests are still attempted. server.stop() is always
+    called after a successful start.
     """
     cid = candidate["id"]
     flags = list(candidate.get("flags") or [])
@@ -479,22 +498,31 @@ def run_candidate(server: Server, candidate: dict, *, runs: int,
     records.append(load_rec)
 
     try:
-        plan = [("warmup", 0)] + [("run", i) for i in range(1, runs + 1)]
-        for idx, (phase, run_no) in enumerate(plan):
+        # Request plan: warmup, optional prefill probe, then the measured runs.
+        plan = [("warmup", 0, prompt, n_predict)]
+        if prefill_prompt is not None:
+            plan.append(("prefill", 0, prefill_prompt, 1))
+        plan += [("run", i, prompt, n_predict) for i in range(1, runs + 1)]
+        for idx, (phase, run_no, req_prompt, req_n_predict) in enumerate(plan):
             rec = _measure_record(cid, phase, run_no)
             if phase == "run" and clock_sampler is not None:
                 clock_sampler.start()
             try:
                 t0 = time.monotonic()
-                response = server.complete(prompt, n_predict=n_predict)
+                response = server.complete(req_prompt, n_predict=req_n_predict)
                 wall_s = time.monotonic() - t0
                 timings = parse_timings(response)
                 rec["prefill_tps"] = timings["prefill_tps"]
-                rec["decode_tps"] = timings["decode_tps"]
+                if phase == "prefill":
+                    # n_predict=1: the single token is free (last prompt
+                    # batch logits) — no decode phase to report.
+                    rec["decode_tps"] = None
+                else:
+                    rec["decode_tps"] = timings["decode_tps"]
                 pred_ms = timings.get("predicted_ms")
                 if isinstance(pred_ms, (int, float)) and pred_ms > 0:
                     rec["ttft_ms"] = max(0.0, wall_s * 1000.0 - pred_ms)
-            except Exception as e:  # failed run: record it, keep going
+            except Exception as e:  # failed request: record it, keep going
                 rec["error"] = str(e)
             if phase == "run" and clock_sampler is not None:
                 stats = clock_sampler.stop()
