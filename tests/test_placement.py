@@ -1,0 +1,446 @@
+"""Tests for src/moe_pick/placement.py — Task B. stdlib unittest only."""
+
+import unittest
+
+from src.moe_pick.placement import (
+    PlacementError,
+    enumerate_candidates,
+    kv_bytes,
+)
+
+_MiB = 1024 * 1024
+
+
+def make_model(L=4, attn_bytes=1000, expert_bytes=5000, embd_bytes=2000,
+               other_bytes=0, head_count_kv=2, head_dim=64, ctx_len=1024,
+               shared_ffn=0, latent=None, with_other_tensor=False,
+               expert_count=8, attn_k_out_dim=None, embedding_length=2048,
+               with_attn_k_tensor=True):
+    """Build a synthetic model.json dict per V0-BUILD.md Interface 1 (r3).
+
+    Each layer gets one 'attn' tensor (named attn_k.weight with dims
+    [embedding_length, attn_k_out_dim], defaulting to head_count_kv*head_dim
+    so the head_dim cross-check passes) and one 'expert' tensor; one 'embd'
+    tensor; optionally one 'other' tensor. Tensor records carry the r3
+    'dims' field.
+    """
+    n_embd_k_gqa = head_count_kv * head_dim
+    if attn_k_out_dim is None:
+        attn_k_out_dim = n_embd_k_gqa
+    tensors = [{
+        "name": "token_embd.weight", "layer": None, "group": "embd",
+        "ggml_type": "f16", "ggml_type_id": 1,
+        "dims": [embedding_length, embedding_length],
+        "nelements": embd_bytes // 2, "n_bytes": embd_bytes, "shard": 0,
+    }]
+    if with_other_tensor:
+        tensors.append({
+            "name": "output.weight", "layer": None, "group": "other",
+            "ggml_type": "f16", "ggml_type_id": 1,
+            "dims": [embedding_length, embedding_length],
+            "nelements": other_bytes // 2, "n_bytes": other_bytes, "shard": 0,
+        })
+    for i in range(L):
+        if with_attn_k_tensor:
+            tensors.append({
+                "name": f"blk.{i}.attn_k.weight", "layer": i, "group": "attn",
+                "ggml_type": "f16", "ggml_type_id": 1,
+                "dims": [embedding_length, attn_k_out_dim],
+                "nelements": attn_bytes // 2, "n_bytes": attn_bytes, "shard": 0,
+            })
+        else:
+            tensors.append({
+                "name": f"blk.{i}.attn_q.weight", "layer": i, "group": "attn",
+                "ggml_type": "f16", "ggml_type_id": 1,
+                "dims": [embedding_length, embedding_length],
+                "nelements": attn_bytes // 2, "n_bytes": attn_bytes, "shard": 0,
+            })
+        tensors.append({
+            "name": f"blk.{i}.ffn_gate_exps.weight", "layer": i, "group": "expert",
+            "ggml_type": "q4_0", "ggml_type_id": 2,
+            "dims": [768, embedding_length],
+            "nelements": expert_bytes * 2, "n_bytes": expert_bytes, "shard": 0,
+        })
+    return {
+        "path": "/tmp/synthetic.gguf",
+        "shards": ["/tmp/synthetic.gguf"],
+        "identity": {"algo": "sha256", "shard_sha256": ["00" * 32],
+                     "combined_sha256": "11" * 32},
+        "size_bytes": 12345,
+        "architecture": "qwen3moe",
+        "metadata": {"block_count": L},
+        "block_count": L,
+        "expert_count": expert_count,
+        "expert_used_count": 2,
+        "expert_feed_forward_length": 768,
+        "expert_shared_feed_forward_length": shared_ffn,
+        "expert_latent_length": latent,
+        "context_length": ctx_len,
+        "embedding_length": embedding_length,
+        "head_count": 8,
+        "head_count_kv": head_count_kv,
+        "head_dim": head_dim,
+        "next_predict_count": 0,
+        "tensors": tensors,
+    }
+
+
+class TestKvBytes(unittest.TestCase):
+    def test_f16_hand_computation(self):
+        # L=4 layers, hkv=2, hd=64, ctx=1024, f16 (2 B/elem, blck=1)
+        # per layer per matrix: 2*64*1024 = 131072 elems * 2 B = 262144 B
+        # K+V = 524288 B/layer; total = 4 * 524288 = 2097152
+        m = make_model(L=4, head_count_kv=2, head_dim=64)
+        self.assertEqual(kv_bytes(m, 1024, "f16"), 4 * 2 * 2 * 64 * 1024 * 2)
+
+    def test_q8_0_hand_computation(self):
+        # q8_0: blck=32, type_size=34 -> 34/32 bytes/elem
+        # per layer per matrix: 2*64*1024 = 131072 elems -> 131072/32 = 4096
+        # blocks * 34 B = 139264 B; K+V = 278528; total = 4 * 278528 = 1114112
+        m = make_model(L=4, head_count_kv=2, head_dim=64)
+        expected = 4 * 2 * (2 * 64 * 1024 // 32) * 34
+        self.assertEqual(kv_bytes(m, 1024, "q8_0"), expected)
+        self.assertEqual(expected, 1114112)
+
+    def test_q4_0_hand_computation(self):
+        # q4_0: blck=32, type_size=18 -> 18/32 bytes/elem
+        # per layer per matrix: 131072 elems -> 4096 blocks * 18 B = 73728 B
+        # K+V = 147456; total = 4 * 147456 = 589824
+        m = make_model(L=4, head_count_kv=2, head_dim=64)
+        expected = 4 * 2 * (2 * 64 * 1024 // 32) * 18
+        self.assertEqual(kv_bytes(m, 1024, "q4_0"), expected)
+        self.assertEqual(expected, 589824)
+
+    def test_q4_0_less_than_q8_0_less_than_f16(self):
+        m = make_model(L=4, head_count_kv=2, head_dim=64)
+        self.assertLess(kv_bytes(m, 1024, "q4_0"), kv_bytes(m, 1024, "q8_0"))
+        self.assertLess(kv_bytes(m, 1024, "q8_0"), kv_bytes(m, 1024, "f16"))
+
+    def test_ctx_scaling(self):
+        m = make_model(L=4, head_count_kv=2, head_dim=64)
+        self.assertEqual(kv_bytes(m, 2048, "f16"), 2 * kv_bytes(m, 1024, "f16"))
+
+    def test_layers_scaling(self):
+        m4 = make_model(L=4, head_count_kv=2, head_dim=64)
+        m8 = make_model(L=8, head_count_kv=2, head_dim=64)
+        self.assertEqual(kv_bytes(m8, 1024, "f16"), 2 * kv_bytes(m4, 1024, "f16"))
+
+    def test_unknown_kv_type_raises(self):
+        m = make_model()
+        with self.assertRaises(PlacementError):
+            kv_bytes(m, 1024, "q3_k_M")
+
+    def test_quantized_kv_row_alignment_enforced(self):
+        # head_count_kv=1, head_dim=100 -> n_embd_k_gqa=100, not a multiple
+        # of 32 -> PlacementError for quantized types, OK for f16.
+        m = make_model(L=1, head_count_kv=1, head_dim=100)
+        for kt in ("q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl"):
+            with self.assertRaises(PlacementError, msg=kt):
+                kv_bytes(m, 1024, kt)
+        # f16/f32/bf16/f8_e4m3 have blck_size=1: always aligned
+        self.assertGreater(kv_bytes(m, 1024, "f16"), 0)
+        self.assertGreater(kv_bytes(m, 1024, "f32"), 0)
+
+    def test_aligned_quantized_kv_ok(self):
+        # head_count_kv=2, head_dim=64 -> n_embd_k_gqa=128, 128 % 32 == 0
+        m = make_model(L=1, head_count_kv=2, head_dim=64)
+        self.assertGreater(kv_bytes(m, 1024, "q8_0"), 0)
+        self.assertGreater(kv_bytes(m, 1024, "q4_0"), 0)
+
+    def test_kv_bytes_does_not_validate_model(self):
+        # kv_bytes is a pure function of metadata; it should work even on a
+        # model that enumerate_candidates would reject (e.g. shared experts).
+        m = make_model(shared_ffn=768)
+        self.assertGreater(kv_bytes(m, 1024, "f16"), 0)
+
+
+class TestEnumerateCandidates(unittest.TestCase):
+    def test_candidate_count(self):
+        # (L+1) k-values x len(ub_grid) x len(kv_grid)
+        m = make_model(L=4)
+        cands = enumerate_candidates(m, vram_cap_mb=1000, ctx=1024,
+                                     ub_grid=[128, 256], kv_grid=["f16", "q8_0"])
+        self.assertEqual(len(cands), 5 * 2 * 2)
+
+    def test_ids_sequential(self):
+        m = make_model(L=4)
+        cands = enumerate_candidates(m, vram_cap_mb=1000, ctx=1024,
+                                     ub_grid=[128], kv_grid=["f16"])
+        self.assertEqual([c["id"] for c in cands], [1, 2, 3, 4, 5])
+
+    def test_frontier_monotonicity_resident_non_increasing(self):
+        # GPU-resident bytes must be non-increasing as k grows
+        m = make_model(L=4, attn_bytes=1000, expert_bytes=5000, embd_bytes=2000)
+        cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                     ub_grid=[128], kv_grid=["f16"])
+        residents = [c["resident_bytes"] for c in cands]
+        for i in range(len(residents) - 1):
+            self.assertGreaterEqual(residents[i], residents[i + 1],
+                                    f"resident increased at k={i}->{i+1}")
+        # k=0: all experts on GPU: 4*1000 + 2000 + 4*5000 = 26000
+        self.assertEqual(residents[0], 4 * 1000 + 2000 + 4 * 5000)
+        # k=L: no experts on GPU: 4*1000 + 2000 = 6000
+        self.assertEqual(residents[-1], 4 * 1000 + 2000)
+
+    def test_frontier_monotonicity_fits(self):
+        # if k fits then k+1 fits (resident decreases with k)
+        m = make_model(L=4, attn_bytes=1000, expert_bytes=5000, embd_bytes=2000)
+        kv = kv_bytes(m, 1024, "q4_0")  # 589824
+        margin = 512 * _MiB
+        cap_bytes = 6000 + 3 * 5000 + kv + margin  # exactly fits k=1
+        cap_mb = cap_bytes // _MiB + 1
+        cands = enumerate_candidates(m, vram_cap_mb=cap_mb, ctx=1024,
+                                     ub_grid=[128], kv_grid=["q4_0"], margin_mb=512)
+        fits = [c["fits"] for c in cands]
+        seen_fit = False
+        for f in fits:
+            if seen_fit:
+                self.assertTrue(f, "a larger k stopped fitting after one fit")
+            if f:
+                seen_fit = True
+
+    def test_nkvo_excludes_kv_from_vram_budget(self):
+        m = make_model(L=4, attn_bytes=1000, expert_bytes=5000, embd_bytes=2000)
+        ctx = 1024
+        kv = kv_bytes(m, ctx, "q8_0")  # 1114112 bytes
+        # Cap that fits resident(4)=6000 + margin but NOT + kv:
+        # without nkvo, k=4 does not fit; with nkvo=True, KV is on CPU and
+        # k=4 (and more) fit.
+        cap_bytes = 6000 + 512 * _MiB + 1000
+        cap_mb = -(-cap_bytes // _MiB)
+        without = enumerate_candidates(m, vram_cap_mb=cap_mb, ctx=ctx,
+                                       ub_grid=[128], kv_grid=["q8_0"],
+                                       nkvo=False, margin_mb=512)
+        with_nkvo = enumerate_candidates(m, vram_cap_mb=cap_mb, ctx=ctx,
+                                         ub_grid=[128], kv_grid=["q8_0"],
+                                         nkvo=True, margin_mb=512)
+        fits_without = [c["fits"] for c in without]
+        fits_with = [c["fits"] for c in with_nkvo]
+        # nkvo must not reduce the number of fitting candidates
+        self.assertGreaterEqual(sum(fits_with), sum(fits_without))
+        # k=4 (smallest resident) does not fit without nkvo, fits with
+        self.assertFalse(fits_without[-1])
+        self.assertTrue(fits_with[-1])
+        # kv_location recorded on every candidate
+        self.assertTrue(all(c["kv_location"] == "vram" for c in without))
+        self.assertTrue(all(c["kv_location"] == "cpu" for c in with_nkvo))
+        # -nkvo is NOT a per-candidate flag: candidate flags unchanged
+        for c in with_nkvo:
+            if c["fits"]:
+                self.assertNotIn("-nkvo", c["flags"])
+                self.assertNotIn("--no-kv-offload", c["flags"])
+
+    def test_nkvo_flags_unchanged_vs_default(self):
+        # candidate flags must be identical with nkvo=True/False
+        m = make_model(L=4)
+        kw = dict(vram_cap_mb=100000, ctx=1024, ub_grid=[256], kv_grid=["q8_0"])
+        a = enumerate_candidates(m, nkvo=False, **kw)
+        b = enumerate_candidates(m, nkvo=True, **kw)
+        self.assertEqual([c["flags"] for c in a], [c["flags"] for c in b])
+
+    def test_margin_handling(self):
+        m = make_model(L=2, attn_bytes=1000, expert_bytes=5000, embd_bytes=2000)
+        ctx = 1024
+        kv = kv_bytes(m, ctx, "f16")
+        # resident(k) = 2*1000 + 2000 + (2-k)*5000; k=2 -> 4000
+        base = 4000 + kv  # resident(2) + kv
+        cap_mb = -(-(base + 100) // _MiB)  # just above base
+        cands_no_margin = enumerate_candidates(
+            m, vram_cap_mb=cap_mb, ctx=ctx, ub_grid=[128], kv_grid=["f16"],
+            margin_mb=0)
+        cands_margin = enumerate_candidates(
+            m, vram_cap_mb=cap_mb, ctx=ctx, ub_grid=[128], kv_grid=["f16"],
+            margin_mb=512)
+        # k=2 (last candidate) fits without margin but not with
+        self.assertTrue(cands_no_margin[-1]["fits"])
+        self.assertFalse(cands_margin[-1]["fits"])
+
+    def test_canonical_flags_k0(self):
+        m = make_model(L=4)
+        cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                     ub_grid=[256], kv_grid=["q8_0"])
+        c0 = cands[0]  # k=0
+        self.assertEqual(c0["ncmoe"], 0)
+        self.assertEqual(c0["flags"],
+                         ["-ngl", "99", "-ub", "256",
+                          "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"])
+
+    def test_canonical_flags_k_mid(self):
+        m = make_model(L=4)
+        cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                     ub_grid=[256], kv_grid=["q8_0"])
+        c2 = cands[2]  # k=2 (0<k<L)
+        self.assertEqual(c2["ncmoe"], 2)
+        self.assertEqual(c2["flags"],
+                         ["-ngl", "99", "-ncmoe", "2", "-ub", "256",
+                          "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"])
+
+    def test_canonical_flags_k_eq_L(self):
+        m = make_model(L=4)
+        cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                     ub_grid=[256], kv_grid=["q8_0"])
+        cL = cands[4]  # k=L=4
+        self.assertEqual(cL["ncmoe"], 4)
+        self.assertEqual(cL["flags"],
+                         ["-ngl", "99", "-cmoe", "-ub", "256",
+                          "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"])
+
+    def test_infeasible_emitted_with_empty_flags_and_notes(self):
+        m = make_model(L=4, attn_bytes=1000, expert_bytes=5000, embd_bytes=2000)
+        cands = enumerate_candidates(m, vram_cap_mb=1, ctx=1024,
+                                     ub_grid=[128, 256], kv_grid=["f16", "q8_0"])
+        self.assertEqual(len(cands), 5 * 2 * 2)
+        for c in cands:
+            self.assertFalse(c["fits"])
+            self.assertEqual(c["flags"], [])
+            self.assertTrue(c["notes"], "infeasible candidate must have notes")
+            self.assertIn("infeasible", c["notes"])
+
+    def test_feasible_candidate_record_shape(self):
+        m = make_model(L=4, attn_bytes=1000, expert_bytes=5000, embd_bytes=2000)
+        cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                     ub_grid=[256], kv_grid=["q8_0"])
+        c = cands[0]
+        for field in ("id", "ncmoe", "ngl", "ub", "kv", "ctx", "fits",
+                      "resident_bytes", "kv_bytes", "total_bytes",
+                      "vram_cap_bytes", "kv_location", "flags", "notes"):
+            self.assertIn(field, c)
+        self.assertEqual(c["ngl"], 99)
+        self.assertEqual(c["ub"], 256)
+        self.assertEqual(c["kv"], "q8_0")
+        self.assertEqual(c["ctx"], 1024)
+        self.assertEqual(c["vram_cap_bytes"], 100000 * _MiB)
+        self.assertEqual(c["total_bytes"], c["resident_bytes"] + c["kv_bytes"])
+        self.assertEqual(c["kv_location"], "vram")
+        self.assertTrue(c["fits"])
+        self.assertEqual(c["notes"], "")
+
+    def test_other_group_counted_in_resident(self):
+        m = make_model(L=2, attn_bytes=1000, expert_bytes=5000,
+                       embd_bytes=2000, other_bytes=700, with_other_tensor=True)
+        cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                     ub_grid=[128], kv_grid=["f16"])
+        # k=0: 2*1000 + 2000 + 700 + 2*5000 = 14700
+        self.assertEqual(cands[0]["resident_bytes"], 14700)
+        # k=2: 2*1000 + 2000 + 700 = 4700
+        self.assertEqual(cands[2]["resident_bytes"], 4700)
+
+    def test_no_attn_k_tensor_skips_cross_check(self):
+        # attn_q-only tensors: no attn_k/v signal, cross-check is skipped
+        m = make_model(L=2, with_attn_k_tensor=False)
+        cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                     ub_grid=[128], kv_grid=["f16"])
+        self.assertEqual(len(cands), 3)
+
+
+class TestPlacementErrors(unittest.TestCase):
+    def test_shared_experts_metadata_raises(self):
+        m = make_model(shared_ffn=768)
+        with self.assertRaises(PlacementError):
+            enumerate_candidates(m, vram_cap_mb=1000, ctx=1024,
+                                 ub_grid=[128], kv_grid=["f16"])
+
+    def test_latent_experts_metadata_raises(self):
+        m = make_model(latent=512)
+        with self.assertRaises(PlacementError):
+            enumerate_candidates(m, vram_cap_mb=1000, ctx=1024,
+                                 ub_grid=[128], kv_grid=["f16"])
+
+    def test_shared_expert_tensor_raises(self):
+        m = make_model()
+        m["tensors"].append({
+            "name": "blk.0.ffn_gate_ch_exps.weight", "layer": 0,
+            "group": "shared_expert", "ggml_type": "q4_0", "ggml_type_id": 2,
+            "dims": [768, 2048], "nelements": 100, "n_bytes": 100, "shard": 0,
+        })
+        with self.assertRaises(PlacementError):
+            enumerate_candidates(m, vram_cap_mb=1000, ctx=1024,
+                                 ub_grid=[128], kv_grid=["f16"])
+
+    def test_unknown_group_raises(self):
+        m = make_model()
+        m["tensors"].append({
+            "name": "blk.0.weird.weight", "layer": 0, "group": "mystery",
+            "ggml_type": "f16", "ggml_type_id": 1, "dims": [10, 10],
+            "nelements": 10, "n_bytes": 20, "shard": 0,
+        })
+        with self.assertRaises(PlacementError):
+            enumerate_candidates(m, vram_cap_mb=1000, ctx=1024,
+                                 ub_grid=[128], kv_grid=["f16"])
+
+    def test_dense_expert_count_zero_raises(self):
+        m = make_model(expert_count=0)
+        with self.assertRaises(PlacementError) as ctx:
+            enumerate_candidates(m, vram_cap_mb=1000, ctx=1024,
+                                 ub_grid=[128], kv_grid=["f16"])
+        self.assertIn("not an MoE model", str(ctx.exception))
+
+    def test_dense_no_expert_tensors_raises(self):
+        m = make_model()
+        m["tensors"] = [t for t in m["tensors"] if t["group"] != "expert"]
+        with self.assertRaises(PlacementError) as ctx:
+            enumerate_candidates(m, vram_cap_mb=1000, ctx=1024,
+                                 ub_grid=[128], kv_grid=["f16"])
+        self.assertIn("not an MoE model", str(ctx.exception))
+
+    def test_head_dim_mismatch_raises(self):
+        # metadata: head_count_kv=2, head_dim=64 -> expected attn_k output
+        # dim 128; tensor says 256 (implies head_dim=128) -> PlacementError
+        # with both values in the message (gemma4 pattern).
+        m = make_model(L=2, head_count_kv=2, head_dim=64, attn_k_out_dim=256)
+        with self.assertRaises(PlacementError) as ctx:
+            enumerate_candidates(m, vram_cap_mb=1000, ctx=1024,
+                                 ub_grid=[128], kv_grid=["f16"])
+        msg = str(ctx.exception)
+        self.assertIn("head_dim", msg)
+        self.assertIn("64", msg)
+        self.assertIn("256", msg)
+        self.assertIn("attn_k", msg)
+
+    def test_head_dim_mismatch_v_tensor_raises(self):
+        m = make_model(L=2, head_count_kv=2, head_dim=64)
+        # corrupt an attn_v tensor's dims (add one with wrong output dim)
+        m["tensors"].append({
+            "name": "blk.0.attn_v.weight", "layer": 0, "group": "attn",
+            "ggml_type": "f16", "ggml_type_id": 1, "dims": [2048, 999],
+            "nelements": 10, "n_bytes": 20, "shard": 0,
+        })
+        with self.assertRaises(PlacementError):
+            enumerate_candidates(m, vram_cap_mb=1000, ctx=1024,
+                                 ub_grid=[128], kv_grid=["f16"])
+
+    def test_head_dim_match_passes(self):
+        # dims consistent with metadata: no error
+        m = make_model(L=2, head_count_kv=2, head_dim=64,
+                       attn_k_out_dim=128)
+        cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                     ub_grid=[128], kv_grid=["f16"])
+        self.assertEqual(len(cands), 3)
+
+    def test_head_dim_cross_check_skips_1d_tensors(self):
+        # 1D attn_k_norm.weight (dims=[head_dim]) carries no output-dim
+        # signal and must not trigger the cross-check.
+        m = make_model(L=2, head_count_kv=2, head_dim=64)
+        m["tensors"].append({
+            "name": "blk.0.attn_k_norm.weight", "layer": 0, "group": "attn",
+            "ggml_type": "f16", "ggml_type_id": 1, "dims": [64],
+            "nelements": 64, "n_bytes": 128, "shard": 0,
+        })
+        cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                     ub_grid=[128], kv_grid=["f16"])
+        self.assertEqual(len(cands), 3)
+
+    def test_unaligned_kv_row_raises_in_enumerate(self):
+        # head_count_kv=1, head_dim=100 -> 100 % 32 != 0 for q8_0
+        m = make_model(L=2, head_count_kv=1, head_dim=100)
+        with self.assertRaises(PlacementError):
+            enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                 ub_grid=[128], kv_grid=["q8_0"])
+        # f16 is fine (blck_size=1)
+        cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                     ub_grid=[128], kv_grid=["f16"])
+        self.assertEqual(len(cands), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
