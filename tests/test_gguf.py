@@ -247,6 +247,26 @@ class TestHappyPath(GGUFTestCase):
         self.assertEqual(len(ident["shard_sha256"]), 1)
         self.assertEqual(len(ident["combined_sha256"]), 64)
 
+    def test_tensor_dims(self):
+        """Interface 1 r3: every tensor record carries its GGUF dims."""
+        path = self.write("model.gguf", build_gguf(MOE_TENSORS, moe_kv()))
+        model = load_model(path)
+        by_name = {t["name"]: t for t in model["tensors"]}
+        self.assertEqual(len(by_name), len(MOE_TENSORS))
+        for name, dims, _type_id in MOE_TENSORS:
+            with self.subTest(tensor=name):
+                t = by_name[name]
+                self.assertEqual(t["dims"], list(dims))
+                nelements = 1
+                for d in dims:
+                    nelements *= d
+                self.assertEqual(t["nelements"], nelements)
+        # Spot-check exact arrays (ne[0] fastest-varying).
+        self.assertEqual(by_name["token_embd.weight"]["dims"], [128, 1000])
+        self.assertEqual(by_name["blk.0.ffn_gate_exps.weight"]["dims"],
+                         [64, 32, 4])
+        self.assertEqual(by_name["blk.0.ffn_norm.weight"]["dims"], [128])
+
 
 class TestMultiShard(GGUFTestCase):
     def _write_shards(self, shard2_kv_extra=None, shard2_tensors=None):
@@ -356,6 +376,29 @@ class TestFailLoudly(GGUFTestCase):
         path = self.write("model.gguf", build_gguf(tensors, moe_kv()))
         with self.assertRaises(ModelError):
             load_model(path)
+
+    def test_expert_looking_tensor_name(self):
+        """Interface 1 r3: names containing 'exps' that match no known
+        expert pattern must raise, not fall through to group 'other'."""
+        for name in ("blk.0.ffn_gate_exps_v2.weight",
+                     "blk.0.ffn_up_exps_v2.weight",
+                     "blk.0.ffn_down_exps.5.weight",
+                     "output_exps.weight"):
+            with self.subTest(tensor=name):
+                tensors = [(name, (64, 32), 2)]
+                path = self.write("model.gguf", build_gguf(tensors, moe_kv()))
+                with self.assertRaises(ModelError):
+                    load_model(path)
+
+    def test_per_expert_indexed_tensor_still_expert(self):
+        """Positive control: known expert patterns must not be caught by
+        the 'exps' guard (here: per-expert ffn_gate.N naming)."""
+        tensors = [("blk.0.ffn_gate.3.weight", (128, 64), 0)]
+        path = self.write("model.gguf", build_gguf(tensors, moe_kv()))
+        model = load_model(path)
+        t = model["tensors"][0]
+        self.assertEqual(t["group"], "expert")
+        self.assertEqual(t["layer"], 0)
 
     def test_truncated_data_section(self):
         # Valid header + tensor infos, but the data section is cut short.

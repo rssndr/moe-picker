@@ -39,6 +39,9 @@ Interface 1 (model.json) notes / interpretation decisions:
 - `head_dim` is derived: `<arch>.attention.key_length` if present, else
   embedding_length // head_count when both are present and divide evenly,
   else null.
+- Each tensor record carries `dims` (the GGUF dimension array, ne[0]
+  fastest-varying) so consumers can cross-check `head_dim` against
+  attention tensor shapes (Interface 1 r3).
 - `size_bytes` is the sum of all shard file sizes (total model bytes).
 - `combined_sha256` = sha256 hex digest of the ASCII string formed by
   concatenating the per-shard hex digests in shard order, i.e.
@@ -238,11 +241,19 @@ def classify_tensor(name: str) -> tuple:
             return layer, "expert"
         if "shexp" in rest:
             return layer, "shared_expert"
+        if "exps" in rest:
+            # Expert-looking name that matched no known expert pattern
+            # (Interface 1 r3): fail loudly instead of silently counting
+            # it as non-expert ("other") bytes.
+            raise ModelError(f"unrecognized expert tensor name: {name!r}")
         if (rest in _OTHER_BLOCK_EXACT
                 or rest.startswith(_OTHER_BLOCK_PREFIXES)):
             return layer, "other"
         raise ModelError(f"unclassifiable tensor name: {name!r}")
-    # Non-block (global) tensor.
+    # Non-block (global) tensor. No known global tensor contains "exps";
+    # an expert-looking global name is likewise an error, not "embd"/"other".
+    if "exps" in base:
+        raise ModelError(f"unrecognized expert tensor name: {name!r}")
     if base.startswith(_EMBD_GLOBAL_PREFIXES):
         return None, "embd"
     if base in _OTHER_GLOBAL_EXACT or base.startswith(_OTHER_GLOBAL_PREFIXES):
@@ -587,6 +598,7 @@ def load_model(path: str) -> dict:
             "group": group,
             "ggml_type": t["ggml_type"],
             "ggml_type_id": t["ggml_type_id"],
+            "dims": t["dims"],
             "nelements": t["nelements"],
             "n_bytes": t["n_bytes"],
             "shard": t["shard"],
