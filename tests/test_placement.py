@@ -13,16 +13,19 @@ _MiB = 1024 * 1024
 
 def make_model(L=4, attn_bytes=1000, expert_bytes=5000, embd_bytes=2000,
                other_bytes=0, head_count_kv=2, head_dim=64, ctx_len=1024,
-               shared_ffn=0, latent=None, with_other_tensor=False,
-               expert_count=8, attn_k_out_dim=None, embedding_length=2048,
+               shared_ffn=0, shared_bytes=0, latent=None,
+               with_other_tensor=False, expert_count=8,
+               attn_k_out_dim=None, embedding_length=2048,
                with_attn_k_tensor=True):
-    """Build a synthetic model.json dict per V0-BUILD.md Interface 1 (r3).
+    """Build a synthetic model.json dict per V0-BUILD.md Interface 1 (r3/r4).
 
     Each layer gets one 'attn' tensor (named attn_k.weight with dims
     [embedding_length, attn_k_out_dim], defaulting to head_count_kv*head_dim
-    so the head_dim cross-check passes) and one 'expert' tensor; one 'embd'
-    tensor; optionally one 'other' tensor. Tensor records carry the r3
-    'dims' field.
+    so the head_dim cross-check passes), one routed 'expert' tensor, and —
+    when shared_bytes > 0 — one 'shared_expert' tensor (ffn_gate_shexp).
+    One 'embd' tensor; optionally one 'other' tensor. Tensor records carry
+    the r3 'dims' field. shared_bytes is PER-LAYER; the model total is
+    L * shared_bytes.
     """
     n_embd_k_gqa = head_count_kv * head_dim
     if attn_k_out_dim is None:
@@ -61,6 +64,14 @@ def make_model(L=4, attn_bytes=1000, expert_bytes=5000, embd_bytes=2000,
             "dims": [768, embedding_length],
             "nelements": expert_bytes * 2, "n_bytes": expert_bytes, "shard": 0,
         })
+        if shared_bytes:
+            tensors.append({
+                "name": f"blk.{i}.ffn_gate_shexp.weight", "layer": i,
+                "group": "shared_expert", "ggml_type": "q4_0",
+                "ggml_type_id": 2, "dims": [768, embedding_length],
+                "nelements": shared_bytes * 2, "n_bytes": shared_bytes,
+                "shard": 0,
+            })
     return {
         "path": "/tmp/synthetic.gguf",
         "shards": ["/tmp/synthetic.gguf"],
@@ -334,25 +345,41 @@ class TestEnumerateCandidates(unittest.TestCase):
 
 
 class TestPlacementErrors(unittest.TestCase):
-    def test_shared_experts_metadata_raises(self):
-        m = make_model(shared_ffn=768)
-        with self.assertRaises(PlacementError):
-            enumerate_candidates(m, vram_cap_mb=1000, ctx=1024,
-                                 ub_grid=[128], kv_grid=["f16"])
+    def test_shared_experts_supported(self):
+        # v0.1: shared_ffn>0 metadata + shexp tensors -> enumerated (not
+        # raised). Shared bytes are GPU-resident for every k: resident_bytes
+        # shifts by the same total for all k and the frontier stays
+        # monotonic (each step down in k removes exactly one layer of
+        # routed expert bytes).
+        m = make_model(L=4, shared_ffn=768, shared_bytes=3000)
+        cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                     ub_grid=[128], kv_grid=["f16"])
+        self.assertEqual(len(cands), 5)
+        shared_total = 4 * 3000
+        residents = [c["resident_bytes"] for c in cands]
+        # k=0: 4*1000 attn + 2000 embd + 4*5000 routed + 4*3000 shared
+        self.assertEqual(residents[0], 4 * 1000 + 2000 + 4 * 5000 + shared_total)
+        # k=L: 4*1000 attn + 2000 embd + 4*3000 shared (no routed on GPU)
+        self.assertEqual(residents[-1], 4 * 1000 + 2000 + shared_total)
+        for i in range(len(residents) - 1):
+            # exactly one layer of routed experts moves to CPU per step
+            self.assertEqual(residents[i] - residents[i + 1], 5000)
+            self.assertGreaterEqual(residents[i], residents[i + 1])
+
+    def test_shexp_tensor_with_zero_shared_ffn_metadata(self):
+        # Choice (b): tensor inventory is ground truth. A shexp tensor
+        # present while metadata expert_shared_feed_forward_length == 0
+        # still has its bytes included in the resident base (no raise).
+        m = make_model(L=2, shared_ffn=0, shared_bytes=3000)
+        cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                     ub_grid=[128], kv_grid=["f16"])
+        # k=0: 2*1000 attn + 2000 embd + 2*5000 routed + 2*3000 shared
+        self.assertEqual(cands[0]["resident_bytes"], 20000)
+        # k=L: 2*1000 + 2000 + 2*3000
+        self.assertEqual(cands[-1]["resident_bytes"], 2 * 1000 + 2000 + 6000)
 
     def test_latent_experts_metadata_raises(self):
         m = make_model(latent=512)
-        with self.assertRaises(PlacementError):
-            enumerate_candidates(m, vram_cap_mb=1000, ctx=1024,
-                                 ub_grid=[128], kv_grid=["f16"])
-
-    def test_shared_expert_tensor_raises(self):
-        m = make_model()
-        m["tensors"].append({
-            "name": "blk.0.ffn_gate_ch_exps.weight", "layer": 0,
-            "group": "shared_expert", "ggml_type": "q4_0", "ggml_type_id": 2,
-            "dims": [768, 2048], "nelements": 100, "n_bytes": 100, "shard": 0,
-        })
         with self.assertRaises(PlacementError):
             enumerate_candidates(m, vram_cap_mb=1000, ctx=1024,
                                  ub_grid=[128], kv_grid=["f16"])

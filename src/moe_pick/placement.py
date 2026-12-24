@@ -50,6 +50,16 @@ uses dims[-1] / head_count_kv and fails loudly on metadata/shape conflicts
 (a real gemma4 file has key_length=512 but attn_k.weight dims=[1536, 256]
  implying head_dim=256).
 
+Shared experts (v0.1): SUPPORTED. The -ncmoe/-cmoe CPU override regex
+LLM_FFN_EXPS_REGEX = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps"
+(common/common.h:1330) matches routed `ffn_*_exps` tensors ONLY —
+`ffn_*_shexp` tensors (blk.N.ffn_{gate,up,down}_shexp.weight,
+src/llama-arch.cpp:608-610) are NOT covered — so shared experts stay
+GPU-resident for every k. Their bytes are added to the always-resident
+base (tensor inventory is ground truth: shexp tensors are counted even
+if the metadata expert_shared_feed_forward_length is 0). Latent experts
+/ MLA (expert_latent_length set) still raise PlacementError.
+
 Assumptions (v0):
 - KV rows are block-aligned: head_count_kv * head_dim % blck_size == 0 for
   quantized KV types (enforced in kv_bytes; ggml pads per row).
@@ -163,12 +173,13 @@ def _cross_check_head_dim(model: dict) -> None:
 
 
 def _validate_model(model: dict) -> None:
-    """Fail loudly on architecture features v0 does not model."""
-    if model.get("expert_shared_feed_forward_length", 0):
-        raise PlacementError(
-            "shared experts (expert_shared_feed_forward_length > 0) are not "
-            "modelled in v0; byte math would be wrong"
-        )
+    """Fail loudly on architecture features v0 does not model.
+
+    Shared experts are supported (v0.1): ffn_*_shexp tensors are not
+    covered by the -ncmoe/-cmoe overrides, so they stay GPU-resident for
+    every k and their bytes join the resident base. Latent experts / MLA
+    are still rejected.
+    """
     if model.get("expert_latent_length") is not None:
         raise PlacementError(
             "latent experts / MLA (expert_latent_length set) are not modelled "
@@ -181,17 +192,26 @@ def _validate_model(model: dict) -> None:
     _cross_check_head_dim(model)
 
 
-def _layer_bytes(model: dict) -> tuple[list[int], list[int], int, int]:
+def _layer_bytes(model: dict) -> tuple[list[int], list[int], int, int, int]:
     """Sum tensor n_bytes by group and layer.
 
-    Returns (attn_per_layer, expert_per_layer, embd_bytes, other_bytes).
-    attn/expert lists are indexed by layer (length = block_count).
+    Returns (attn_per_layer, expert_per_layer, embd_bytes, other_bytes,
+    shared_bytes_total). attn/expert lists are indexed by layer (length =
+    block_count).
+
+    Shared-expert bytes are collected as a single TOTAL, not per-layer:
+    the -ncmoe/-cmoe override regex matches routed `ffn_*_exps` tensors
+    only (common/common.h:1330), so shared experts are GPU-resident for
+    every k and only the k-independent total enters the resident base.
+    Tensor inventory is ground truth — shexp tensors are counted even
+    when metadata expert_shared_feed_forward_length is 0.
     """
     L = model["block_count"]
     attn = [0] * L
     expert = [0] * L
     embd = 0
     other = 0
+    shared = 0
     for t in model["tensors"]:
         group = t["group"]
         n = t["n_bytes"]
@@ -204,15 +224,10 @@ def _layer_bytes(model: dict) -> tuple[list[int], list[int], int, int]:
         elif group == "other":
             other += n
         elif group == "shared_expert":
-            # Should have been caught by _validate_model via metadata, but
-            # fail loudly if a tensor slipped through.
-            raise PlacementError(
-                f"shared_expert tensor {t['name']!r} present; v0 does not "
-                "model shared experts"
-            )
+            shared += n
         else:
             raise PlacementError(f"unknown tensor group {group!r} in {t['name']!r}")
-    return attn, expert, embd, other
+    return attn, expert, embd, other, shared
 
 
 def _placement_flags(k: int, L: int, ub: int, kv_type: str) -> list[str]:
@@ -241,30 +256,35 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
     """Enumerate the ncmoe × ub × KV frontier per V0-BUILD.md Interface 2.
 
     Emits every candidate (feasible or not) with canonical flags.
-    Raises PlacementError on shared/latent experts, dense models,
-    head_dim metadata/shape mismatches, and unaligned KV rows.
+    Raises PlacementError on latent experts, dense models, head_dim
+    metadata/shape mismatches, and unaligned KV rows. Shared experts are
+    supported: their bytes are GPU-resident for every k (the -ncmoe/-cmoe
+    override regex covers routed experts only) and are included in the
+    resident base.
 
     Budget: resident(k) + KV_vram + margin <= vram_cap, where
-    resident(k) = all attn + embd + other + expert bytes of layers k..L-1
-    (first k layers' experts on CPU via -ncmoe k / -cmoe) and KV_vram =
-    kv_bytes(...) or 0 when nkvo=True (KV cache entirely on CPU via
-    -nkvo; recorded in the candidate's kv_location field). -nkvo is a
-    run-level base flag added by cli, not a per-candidate flag.
+    resident(k) = (L−k)·expert_bytes + attn + embd + other + shared_expert
+    (first k layers' routed experts on CPU via -ncmoe k / -cmoe; shared
+    experts stay on GPU for every k) and KV_vram = kv_bytes(...) or 0
+    when nkvo=True (KV cache entirely on CPU via -nkvo; recorded in the
+    candidate's kv_location field). -nkvo is a run-level base flag added
+    by cli, not a per-candidate flag.
 
     Assumptions: single sequence (-np 1); compute buffer folded into
     margin_mb.
     """
     _validate_model(model)
     L = model["block_count"]
-    attn, expert, embd, other = _layer_bytes(model)
+    attn, expert, embd, other, shared = _layer_bytes(model)
 
     vram_cap_bytes = vram_cap_mb * _MiB
     margin_bytes = margin_mb * _MiB
 
     # GPU-resident weight bytes per k: attn (all layers) + embd + other
-    # + expert bytes for layers k..L-1.
+    # + shared_expert (all layers, k-independent) + expert bytes for
+    # layers k..L-1 (routed experts of the first k layers on CPU).
     attn_total = sum(attn)
-    base_resident = attn_total + embd + other
+    base_resident = attn_total + embd + other + shared
     # suffix_expert[k] = sum of expert bytes for layers k..L-1
     suffix_expert = [0] * (L + 1)
     for k in range(L - 1, -1, -1):
