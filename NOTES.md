@@ -61,9 +61,12 @@ context, spec-decode.
 - **Split GGUFs** — file identity must hash all shards in order; the
   collection's own default model is 2-shard, so single-file sha256 is
   ambiguous.
-- **`--cache-ram` interaction** — KV spill to RAM changes both the VRAM
-  budget and the RAM-bandwidth ceiling; v0 fixes one setting and records
-  it rather than adding it to the grid.
+- **KV offload (`-nkvo`)** — keeping the KV cache on CPU changes both the
+  VRAM budget and the RAM-bandwidth ceiling; v0 fixes one setting
+  (default off) and records it rather than adding it to the grid.
+  Pre-v0 correction, verified in llama.cpp `common/arg.cpp`: `--cache-ram N`
+  is the server *prompt* cache, not KV spill; the KV-to-CPU lever is
+  `-nkvo`/`--no-kv-offload`.
 - **Spec-decode multiplies the space** (draft placement too) — phase 2,
   off by default.
 
@@ -76,7 +79,9 @@ loop exists; the hard part (thermally honest measurement) is a discipline
 problem, already half-solved by separating fit from bench in the sweep.
 Pre-v0 review pass: interleaved ordering, multi-shard identity, and the
 server-overhead caveat moved into the v0 spec — cheap now, invalidating
-later.
+later. Build-time correction (Task B subagent, verified against source):
+`--cache-ram` is the prompt cache, `-nkvo` is the KV-offload lever, and
+the Stage 2 resident formula had k / L−k swapped.
 
 ## Interface (contract with llmp)
 

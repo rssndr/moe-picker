@@ -12,10 +12,11 @@ def kv_bytes(model: dict, ctx: int, kv_type: str) -> int:
 
 def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                          ub_grid: list[int], kv_grid: list[str],
-                         cache_ram_mb: int = 0, margin_mb: int = 512) -> list[dict]:
+                         nkvo: bool = False, margin_mb: int = 512) -> list[dict]:
     """Enumerate the ncmoe × ub × KV frontier per V0-BUILD.md Interface 2.
 
     Emits every candidate (feasible or not) with canonical flags.
+    When nkvo=True, KV bytes are excluded from the VRAM budget (KV on CPU).
     Raises PlacementError on shared/latent experts (v0: fail loudly).
     """
     raise NotImplementedError

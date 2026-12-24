@@ -16,7 +16,7 @@ def pareto_front(candidates: dict, measures: list[dict], objective: str) -> list
 
 
 def fmt_command(candidate: dict, *, model_path: str, engine_bin: str,
-                port: int, ctx: int, cache_ram_mb: int = 0) -> str:
+                port: int, ctx: int, nkvo: bool = False) -> str:
     """Pasteable llama-server command line for a candidate."""
     raise NotImplementedError
 

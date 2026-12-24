@@ -11,7 +11,8 @@ integrating agent writes `cli.py` afterwards.
   **interleaved candidate ordering**
 - Pareto report + `results.jsonl` with run metadata (multi-shard sha256 /
   engine commit / machine snapshot)
-- `--cache-ram` fixed to one setting per run, recorded in run metadata
+- `-nkvo` (no KV offload) fixed to one setting per run (default off),
+  recorded in run metadata
 - NOT in v0: ceiling model (v1), spec-decode (v2), llmp integration (v3)
 
 ## Hard constraints
@@ -28,7 +29,7 @@ integrating agent writes `cli.py` afterwards.
 
 - GGUF format, ggml type table (block sizes / bytes per type), metadata key
   names, tensor name patterns, server flag semantics: the local llama.cpp
-  checkout at `/home/rssndr/projects/llama.cpp` (grep `src/` and
+  checkout at `/home/rssndr/projects/llama.cpp` (grep `src/`, `common/`,
   `ggml/include/`). Example:
   `grep -rn "LLM_KV_BLOCK_COUNT" ~/projects/llama.cpp/src | head`
 - Bench prior art: `/home/rssndr/projects/bench/ctx256k-sweep.sh` (server
@@ -38,6 +39,13 @@ integrating agent writes `cli.py` afterwards.
 - Real GGUFs for testing (read-only):
   `/home/rssndr/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`
   (2-shard MoE) and `/home/rssndr/models/*.gguf` (single-file models).
+- **Verified pre-v0 (llama.cpp `common/arg.cpp`):** `--cache-ram N` is the
+  server *prompt* cache, NOT KV spill; the KV-to-CPU lever is
+  `-nkvo`/`--no-kv-offload` (bool, all-or-nothing). `-ncmoe N` keeps the
+  first N layers' MoE weights on CPU (so GPU-resident expert bytes shrink
+  as N grows). KV quant sizes use exact ggml block sizes incl. the fp16
+  scale (q8_0 = 34 B / 32 elems, q4_0 = 18 B / 32 elems), not rounded
+  bytes/elem.
 
 ## Repo layout & file ownership
 
@@ -114,11 +122,13 @@ One JSON object per line (`candidates.jsonl`):
 
 - `flags` = the exact placement/batch/KV llama-server args for this
   candidate, in canonical form (Task B). Base flags (`-m`, `--port`, `-c`,
-  `--cache-ram`…) are added by bench/cli.
+  `-nkvo` when set…) are added by bench/cli.
 - Canonical ncmoe mapping: k=0 → `-ngl 99` only; 0<k<L → `-ngl 99 -ncmoe k`;
-  k=L → `-ngl 99 -cmoe`. Verify against llama.cpp source.
+  k=L → `-ngl 99 -cmoe`. Verified against llama.cpp source.
 - Infeasible candidates are still emitted with `fits: false` and empty
   `flags` (the report shows what was pruned and why).
+- `resident_bytes` = GPU-resident bytes = `(L−k)·expert_bytes + attn +
+  embd + other` (first k layers' experts on CPU under `-ncmoe k`).
 
 ## Interface 3 — results.jsonl records (Task C writes; Task D reads)
 
@@ -129,7 +139,7 @@ Run header (written once by cli):
  "model": {"path": "...", "identity": {"...": "..."}, "architecture": "..."},
  "engine": {"bin": "...", "commit": "..."},
  "machine": {"hwprobe": {"...": "..."} },
- "objective": "decode", "ctx": 32764, "vram_cap_mb": 7750, "cache_ram_mb": 0,
+ "objective": "decode", "ctx": 32764, "vram_cap_mb": 7750, "nkvo": false,
  "runs": 3, "cooldown_s": 20, "ub_grid": [1024, 2048, 4096], "kv_grid": ["q8_0"]}
 ```
 
@@ -159,7 +169,8 @@ Measure record:
 `placement.py` (B):
 - `class PlacementError(Exception)`
 - `kv_bytes(model: dict, ctx: int, kv_type: str) -> int`
-- `enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int, ub_grid: list[int], kv_grid: list[str], cache_ram_mb: int = 0, margin_mb: int = 512) -> list[dict]`
+- `enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int, ub_grid: list[int], kv_grid: list[str], nkvo: bool = False, margin_mb: int = 512) -> list[dict]`
+  — when `nkvo=True`, KV bytes are excluded from the VRAM budget (KV on CPU).
 
 `bench.py` (C):
 - `class BenchError(Exception)`
@@ -177,7 +188,7 @@ Measure record:
 - `class ReportError(Exception)`
 - `load_results(path: str) -> dict` — `{"run": header, "candidates": {id: rec}, "measures": [...]}`
 - `pareto_front(candidates: dict, measures: list[dict], objective: str) -> list[int]`
-- `fmt_command(candidate: dict, *, model_path: str, engine_bin: str, port: int, ctx: int, cache_ram_mb: int = 0) -> str`
+- `fmt_command(candidate: dict, *, model_path: str, engine_bin: str, port: int, ctx: int, nkvo: bool = False) -> str`
 - `write_report(results_path: str, out_md: str, objective: str) -> list[int]`
 
 ## Pareto objectives (Task D)
@@ -233,16 +244,21 @@ passes from the repo root.
 ### Task B — placement model (`placement.py` + `tests/test_placement.py`)
 
 Code against the model.json schema (Task A runs concurrently; do not wait
-for it). Byte accounting from `tensors` (sum `n_bytes` by group/layer); KV
-bytes from head_count_kv, head_dim, block_count, ctx, kv_type element size
-(f16=2, q8_0=1, q4_0=0.5 bytes/elem — verify quant semantics in ggml
-source). v0: raise `PlacementError` on shared experts
+for it). Byte accounting from `tensors` (sum `n_bytes` by group/layer);
+GPU-resident = `(L−k)·expert_bytes + attn + embd + other` (first k layers'
+experts on CPU under `-ncmoe k`). KV bytes from head_count_kv, head_dim,
+block_count, ctx, and the **exact ggml block sizes** for kv_type (from
+ggml source, e.g. q8_0 = 34 B / 32 elems, q4_0 = 18 B / 32 elems incl. the
+fp16 scale — NOT rounded 1 / 0.5 B/elem). Budget: GPU_resident + KV_vram +
+margin ≤ VRAM cap, where KV_vram = KV_bytes, or 0 when `nkvo=True` (KV on
+CPU). v0: raise `PlacementError` on shared experts
 (`expert_shared_feed_forward_length` > 0) or latent experts
 (`expert_latent_length` not null) — fail loudly per spec. Verify flag
 semantics against the llama.cpp source. Tests: synthetic model dicts;
 frontier monotonicity (GPU-resident bytes non-increasing as ncmoe k grows;
-if k fits then k+1 fits); KV bytes sanity vs hand computation; cache_ram
-reduces VRAM need; margin handling; canonical flags. Done: unittest passes.
+if k fits then k+1 fits); KV bytes sanity vs hand computation; nkvo
+excludes KV from the VRAM budget; margin handling; canonical flags. Done:
+unittest passes.
 
 ### Task C — bench protocol (`bench.py` + `tests/test_bench.py`)
 
@@ -263,7 +279,9 @@ needed for unit tests. Done: unittest passes.
 
 ### Task D — report (`report.py` + `tests/test_report.py`)
 
-Per Interface 3 + signatures + Pareto objectives above. `report.md` must
+Per Interface 3 + signatures + Pareto objectives above. `fmt_command`
+produces a pasteable llama-server command line from the candidate's flags
+plus base flags (`-m`, `--port`, `-c`, `-nkvo` when set). `report.md` must
 contain: run metadata header (model identity, engine commit, machine,
 objective labelled as a guess when default), Pareto front table, dominated/
 excluded candidates with reasons, KV q4_0 quality-caveat labels, and the

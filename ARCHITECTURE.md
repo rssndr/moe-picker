@@ -13,7 +13,7 @@ speed? The decision space:
 | Expert placement | `-ncmoe N` (first N layers' MoE weights on CPU), `-cmoe` (all), `-ngl`, `-ot '<pattern>=CPU/GPU'` | ordinal / pattern |
 | Batch | `-b`, `-ub` | small grid |
 | KV | `--cache-type-k`, `--cache-type-v` (q8_0/q4_0) | small grid, **not quality-neutral** |
-| KV overflow | `--cache-ram N` (KV spill to RAM) | changes VRAM budget **and** RAM-bandwidth ceiling; v0 fixes one setting, records it |
+| KV offload | `-nkvo` / `--no-kv-offload` (KV cache kept on CPU, all-or-nothing) | changes VRAM budget **and** RAM-bandwidth ceiling; v0 fixes one setting, records it |
 | Context | `-c` | input, not free knob |
 | Loading | `--no-mmap`, `--mlock`, load-mode flags | affects load time, not decode |
 | Spec-decode | `--spec-type draft-mtp`, `--spec-draft-cpu-moe`, `--spec-draft-n-cpu-moe` | **phase 2** — multiplies the space |
@@ -83,18 +83,24 @@ Candidate parameterization (restricted, not blind `-ot` exploration):
   normalize to one canonical form to avoid duplicate candidates)
 - cross product with `ub` grid and KV grid
 
-Budget check per candidate:
+Budget check per candidate (`-ncmoe k` keeps the **first k** layers'
+experts on CPU, so GPU-resident expert bytes *shrink* as k grows —
+verified against llama.cpp `common/arg.cpp:2803`):
 
 ```
-resident(k) = k·expert_bytes + (L−k)·attn_bytes + attn_all_GPU_part + vocab
-KV_bytes(ctx, kv_type) = f(heads, head_dim, layers, ctx, quant)
-fits(k) ⟺ resident(k) + KV_bytes + compute_buf + margin ≤ VRAM_cap
+GPU_resident(k) = (L−k)·expert_bytes + attn_all_layers + embd + vocab
+KV_bytes(ctx, kv_type) = f(heads_kv, head_dim, layers, ctx, quant)
+fits(k) ⟺ GPU_resident(k) + KV_vram + compute_buf + margin ≤ VRAM_cap
+   KV_vram = KV_bytes, or 0 under -nkvo (KV kept on CPU)
 ```
 
-`--cache-ram N` spills KV to RAM: the VRAM budget drops by the spilled
-amount, but RAM-resident KV is read every token → counts against the
-RAM-bandwidth ceiling (stage 3). v0 fixes one cache-ram setting per run and
-records it in the run metadata rather than adding it to the grid.
+`-nkvo` (no KV offload) keeps the entire KV cache on CPU: the VRAM budget
+drops by the full KV_bytes, but RAM-resident KV is read every token →
+counts against the RAM-bandwidth ceiling (stage 3) and system RAM. v0 fixes
+one nkvo setting per run (default off) and records it in the run metadata
+rather than adding it to the grid. **Correction (pre-v0, verified in
+llama.cpp `common/arg.cpp`): `--cache-ram N` is the server *prompt* cache,
+not KV spill — the KV-to-CPU lever is `-nkvo`.**
 
 Output: feasible frontier `k ∈ [0..L]` (plus ub/KV cross products that fit).
 This prunes most of the grid *before* any model is loaded — the expensive
@@ -182,21 +188,21 @@ Per candidate:
 moe-pick --model FILE.gguf --vram-cap 7750 --ctx 32764 \
          [--engine-bin ~/llama.cpp/build/bin] \
          [--ub "1024 2048 4096"] [--kv "q8_0 q4_0"] \
-         [--runs 5] [--cooldown 20] \
+         [--runs 5] [--cooldown 20] [--nkvo] \
          [--objective decode|balanced|prefill|load] \
          [--no-spec] [--calibrate-bandwidth] [--prune-by-ceiling] [--json out.jsonl]
 ```
 
 Defaults: objective=decode, no spec-decode (phase 2), KV=q8_0 only unless
 asked (quality caveat), calibration off (hwprobe estimate used, labelled),
-ceiling pruning off (opt-in, v1).
+ceiling pruning off (opt-in, v1), nkvo off (KV on GPU).
 
 ## Data model (results.jsonl sketch)
 
 ```jsonc
 {"kind":"run","ts":"...","model":{"path":"...","sha256":"...","shards":[...],"name":"..."},
  "engine":{"bin":"...","commit":"..."},"machine":{"hwprobe_snapshot":{...}},
- "objective":"decode","ctx":32764,"vram_cap_mb":7750,"cache_ram_mb":0}
+ "objective":"decode","ctx":32764,"vram_cap_mb":7750,"nkvo":false}
 {"kind":"candidate","ncmoe":24,"ot":null,"ngl":99,"ub":2048,"kv":"q8_0","ctx":32764,
  "fits":true,"resident_mb":7100,"ceiling_tps":31.2,"ceiling_basis":"ram-bandwidth"}
 {"kind":"measure","candidate_id":1,"order":3,"phase":"load|warmup|run","run":2,
