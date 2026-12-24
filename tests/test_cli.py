@@ -78,7 +78,7 @@ class TestCliFitOnly(unittest.TestCase):
             records = [json.loads(line) for line in f if line.strip()]
         kinds = [r["kind"] for r in records]
         self.assertEqual(kinds[0], "run")
-        self.assertEqual(kinds.count("candidate"), 4 * 2 * 1)  # 5 k values x 2 ub x 1 kv... see below
+        self.assertEqual(kinds.count("candidate"), 5 * 2 * 1)  # k in 0..4 x 2 ub x 1 kv
         header = records[0]
         self.assertEqual(header["engine"]["commit"], "abc123")
         self.assertEqual(header["nkvo"], False)
