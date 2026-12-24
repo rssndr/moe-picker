@@ -6,22 +6,31 @@ Byte accounting and flag semantics verified against the local llama.cpp checkout
 - `-cmoe`/`--cpu-moe`        : keep ALL MoE expert weights in CPU
   (common/arg.cpp:2796, pushes llm_ffn_exps_cpu_override())
 - `-ncmoe N`/`--n-cpu-moe N` : keep MoE expert weights of the FIRST N layers
-  (layers 0..N-1) in CPU (common/arg.cpp:2803, llm_add_n_cpu_ffn_overrides
+  (layers 0..N-1) in CPU (common/arg.cpp:2803; llm_add_n_cpu_ffn_overrides
   generates per-block overrides blk.0 .. blk.N-1, common/common.h:1342)
 - `-ngl N`/`--gpu-layers N`  : max number of layers to store in VRAM
   (common/arg.cpp:2854)
 - `-ub N`/`--ubatch-size N`  : physical maximum batch size (common/arg.cpp:1676)
 - `-ctk`/`--cache-type-k`    : KV cache data type for K (common/arg.cpp:2481)
 - `-ctv`/`--cache-type-v`    : KV cache data type for V (common/arg.cpp:2494)
+- `-nkvo`/`--no-kv-offload`  : KV cache on CPU instead of GPU (bool,
+  all-or-nothing; common/arg.cpp:2458 -> cparams.offload_kqv = false ->
+  KV cache buffer type = CPU, src/llama-kv-cache.cpp:216). This is the
+  KV-to-CPU lever; `--cache-ram N` is the server *prompt* cache and does
+  NOT spill KV (tools/server/server-context.cpp:1786).
 - Allowed KV cache types (common/arg.cpp:281-289):
   f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1
 
-KV cache layout (src/llama-kv-cache.cpp:233-234): per layer, K and V are 3D
-tensors [n_embd_k_gqa, kv_size, n_stream] where n_embd_k_gqa =
-head_count_kv * head_dim and kv_size = ctx. Row bytes follow the ggml
-block formula ceil(nelements / blck_size) * type_size (ggml/src/ggml.c:1370).
+KV cache layout (src/llama-kv-cache.cpp:209,233-234): per layer, K and V are
+3D tensors [n_embd_k_gqa, kv_size, n_stream] where n_embd_k_gqa =
+head_count_kv * head_dim and kv_size = ctx. Per-row bytes follow the ggml
+block formula (ggml/src/ggml.c:1370 ggml_row_size asserts
+ne % blck_size == 0 for quantized types), so kv_bytes() enforces that
+n_embd_k_gqa is a multiple of the type's block size and raises
+PlacementError otherwise.
 
-ggml type traits (ggml/src/ggml.c:641+, block structs in ggml/src/ggml-common.h):
+ggml type traits (ggml/src/ggml.c:641+, block structs in
+ggml/src/ggml-common.h):
   f16     : blck=1,  size=2   -> 2.0    bytes/elem
   q8_0    : blck=32, size=34  -> 1.0625 bytes/elem  (2B half scale + 32 int8)
   q4_0    : blck=32, size=18  -> 0.5625 bytes/elem  (2B half scale + 16 nibbles)
@@ -33,15 +42,20 @@ ggml type traits (ggml/src/ggml.c:641+, block structs in ggml/src/ggml-common.h)
   bf16    : blck=1,  size=2   -> 2.0    bytes/elem
   f8_e4m3 : blck=1,  size=1   -> 1.0    bytes/elem
 
-NOTE: the naive "q8_0=1, q4_0=0.5 bytes/elem" in V0-BUILD.md ignores the
-per-block fp16 scale factor. The exact block sizes above are used here.
+Tensor `dims` convention (verified on real GGUFs by parsing tensor infos):
+2D attention weight tensors are [n_embd, n_embd_k/v_gqa] with ne[0]
+fastest-varying, e.g. qwen4 `blk.N.attn_v.weight` dims=[2048, 512] with
+head_count_kv=2, value_length=256 (2*256=512). The head_dim cross-check
+uses dims[-1] / head_count_kv and fails loudly on metadata/shape conflicts
+(a real gemma4 file has key_length=512 but attn_k.weight dims=[1536, 256]
+ implying head_dim=256).
 
-NOTE: `--cache-ram N` in the current llama.cpp is a *server prompt cache*
-(tools/server/server-context.cpp:1786), NOT a KV-spill-to-RAM flag. The
-KV-to-CPU mechanism is `--no-kv-offload`/`-nkvo` (common/arg.cpp:2458).
-The `cache_ram_mb` parameter here models the spec's intended effect (reduce
-VRAM-side KV need); whether the actual flag delivers that is an open
-question for the integrating agent — see final reply.
+Assumptions (v0):
+- KV rows are block-aligned: head_count_kv * head_dim % blck_size == 0 for
+  quantized KV types (enforced in kv_bytes; ggml pads per row).
+- Single sequence (-np 1); n_stream = 1.
+- Compute/intermediate buffer is folded into margin_mb, not modelled
+  separately.
 """
 
 _MiB = 1024 * 1024
@@ -68,7 +82,7 @@ _NGL = 99
 
 
 class PlacementError(Exception):
-    """Raised on unsupported architecture features (shared/latent experts)."""
+    """Raised on unsupported features or inconsistent model metadata."""
 
 
 def _type_traits(kv_type: str) -> tuple[int, int]:
@@ -88,14 +102,64 @@ def kv_bytes(model: dict, ctx: int, kv_type: str) -> int:
     Per layer, K and V each hold head_count_kv * head_dim elements per
     token (src/llama-kv-cache.cpp:209,233-234). Total elements per layer
     per matrix = head_count_kv * head_dim * ctx; K and V double that.
-    Bytes follow the ggml block formula ceil(ne / blck_size) * type_size.
+
+    For quantized types (blck_size > 1) the per-row element count
+    n_embd_k_gqa = head_count_kv * head_dim must be a multiple of the
+    block size — ggml allocates/pads per row (ggml_row_size asserts
+    ne % blck_size == 0). Raises PlacementError otherwise instead of
+    silently misestimating with a ceil over the flattened total.
+
+    Single sequence (-np 1) assumed; compute buffer is not included here
+    (folded into margin_mb by enumerate_candidates).
     """
     blck_size, type_size = _type_traits(kv_type)
     n_embd_k_gqa = model["head_count_kv"] * model["head_dim"]
-    elements_per_matrix = n_embd_k_gqa * ctx  # per layer, K (or V)
+    if blck_size > 1 and n_embd_k_gqa % blck_size != 0:
+        raise PlacementError(
+            f"KV row not block-aligned for {kv_type}: head_count_kv "
+            f"({model['head_count_kv']}) * head_dim ({model['head_dim']}) = "
+            f"{n_embd_k_gqa} elements per row, not a multiple of block size "
+            f"{blck_size}; ggml pads per row so the byte estimate would be "
+            f"wrong"
+        )
+    elements_per_matrix = n_embd_k_gqa * ctx
     blocks = -(-elements_per_matrix // blck_size)  # ceil division
     per_layer = 2 * blocks * type_size  # K + V
     return model["block_count"] * per_layer
+
+
+def _cross_check_head_dim(model: dict) -> None:
+    """Cross-check metadata head_dim against attention tensor shapes.
+
+    For 2D attn_k/attn_v weight tensors the GGUF dims are
+    [n_embd, n_embd_k/v_gqa] (ne[0] fastest-varying), so dims[-1] is the
+    output dim = head_count_kv * head_dim. On mismatch raise PlacementError
+    with both values — fail loudly, never guess (a real gemma4 GGUF has
+    metadata key_length=512 while attn_k.weight dims imply head_dim=256).
+    """
+    hkv = model["head_count_kv"]
+    hkd = hkv * model["head_dim"]
+    for t in model["tensors"]:
+        if t["group"] != "attn":
+            continue
+        name = t["name"]
+        if "attn_k" not in name and "attn_v" not in name:
+            continue
+        dims = t.get("dims")
+        if not dims or len(dims) != 2:
+            continue  # 1D norm/bias tensors carry no head_dim signal
+        out_dim = dims[-1]
+        if out_dim != hkd:
+            if hkv and out_dim % hkv == 0:
+                implied = out_dim // hkv
+            else:
+                implied = f"non-integer ({out_dim}/{hkv})"
+            raise PlacementError(
+                f"head_dim mismatch: metadata head_dim={model['head_dim']} "
+                f"(head_count_kv={hkv} -> expected attn_k/v output dim {hkd}) "
+                f"but tensor {name!r} has output dim {out_dim} "
+                f"(implies head_dim={implied})"
+            )
 
 
 def _validate_model(model: dict) -> None:
@@ -110,6 +174,11 @@ def _validate_model(model: dict) -> None:
             "latent experts / MLA (expert_latent_length set) are not modelled "
             "in v0; KV byte math would be wrong"
         )
+    if model.get("expert_count", 0) == 0:
+        raise PlacementError("not an MoE model: expert_count == 0")
+    if not any(t["group"] == "expert" for t in model["tensors"]):
+        raise PlacementError("not an MoE model: no expert-group tensors")
+    _cross_check_head_dim(model)
 
 
 def _layer_bytes(model: dict) -> tuple[list[int], list[int], int, int]:
@@ -152,6 +221,9 @@ def _placement_flags(k: int, L: int, ub: int, kv_type: str) -> list[str]:
     k=0   -> -ngl 99 only (all experts on GPU)
     0<k<L -> -ngl 99 -ncmoe k (first k layers' experts on CPU)
     k=L   -> -ngl 99 -cmoe (all experts on CPU)
+
+    -nkvo is a run-level base flag added by cli, NOT part of the
+    per-candidate flags.
     """
     if k == 0:
         flags = ["-ngl", str(_NGL)]
@@ -165,15 +237,22 @@ def _placement_flags(k: int, L: int, ub: int, kv_type: str) -> list[str]:
 
 def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                          ub_grid: list[int], kv_grid: list[str],
-                         cache_ram_mb: int = 0, margin_mb: int = 512) -> list[dict]:
+                         nkvo: bool = False, margin_mb: int = 512) -> list[dict]:
     """Enumerate the ncmoe × ub × KV frontier per V0-BUILD.md Interface 2.
 
     Emits every candidate (feasible or not) with canonical flags.
-    Raises PlacementError on shared/latent experts (v0: fail loudly).
+    Raises PlacementError on shared/latent experts, dense models,
+    head_dim metadata/shape mismatches, and unaligned KV rows.
 
-    Budget: resident(k) + max(0, kv_bytes - cache_ram) + margin <= vram_cap,
-    where resident(k) = all attn + embd + other + expert bytes of layers
-    k..L-1 (first k layers' experts are on CPU via -ncmoe k / -cmoe).
+    Budget: resident(k) + KV_vram + margin <= vram_cap, where
+    resident(k) = all attn + embd + other + expert bytes of layers k..L-1
+    (first k layers' experts on CPU via -ncmoe k / -cmoe) and KV_vram =
+    kv_bytes(...) or 0 when nkvo=True (KV cache entirely on CPU via
+    -nkvo; recorded in the candidate's kv_location field). -nkvo is a
+    run-level base flag added by cli, not a per-candidate flag.
+
+    Assumptions: single sequence (-np 1); compute buffer folded into
+    margin_mb.
     """
     _validate_model(model)
     L = model["block_count"]
@@ -181,7 +260,6 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
 
     vram_cap_bytes = vram_cap_mb * _MiB
     margin_bytes = margin_mb * _MiB
-    cache_ram_bytes = cache_ram_mb * _MiB
 
     # GPU-resident weight bytes per k: attn (all layers) + embd + other
     # + expert bytes for layers k..L-1.
@@ -200,9 +278,9 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
             for kv_type in kv_grid:
                 cid += 1
                 kv = kv_bytes(model, ctx, kv_type)
-                # cache_ram spills up to cache_ram_bytes of KV to RAM,
-                # reducing the VRAM-side KV need.
-                kv_vram = max(0, kv - cache_ram_bytes)
+                # nkvo=True: entire KV cache on CPU (-nkvo), excluded from
+                # the VRAM budget.
+                kv_vram = 0 if nkvo else kv
                 total_bytes = resident_bytes + kv
                 vram_needed = resident_bytes + kv_vram + margin_bytes
                 fits = vram_needed <= vram_cap_bytes
@@ -230,6 +308,7 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                     "kv_bytes": kv,
                     "total_bytes": total_bytes,
                     "vram_cap_bytes": vram_cap_bytes,
+                    "kv_location": "cpu" if nkvo else "vram",
                     "flags": flags,
                     "notes": notes,
                 })
