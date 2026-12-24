@@ -56,8 +56,13 @@ def make_order(candidate_ids: list[int], strategy: str = "interleaved",
 
 
 def run_candidate(server: Server, candidate: dict, *, runs: int,
-                  cooldown_s: float, clock_sampler: ClockSampler | None = None) -> list[dict]:
-    """Load + warmup (discarded) + N measured runs; returns measure records."""
+                  cooldown_s: float, clock_sampler: ClockSampler | None = None,
+                  prefill_prompt: str | None = None) -> list[dict]:
+    """Load + warmup (discarded) + optional prefill probe + N measured runs.
+
+    Returns measure records; the cli calls this once per plan visit and
+    fills "order" from the make_order plan.
+    """
     raise NotImplementedError
 
 # TODO(Task C): implement. Unit tests must mock subprocess/urllib — no real server needed.

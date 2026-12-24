@@ -205,7 +205,7 @@ ceiling pruning off (opt-in, v1), nkvo off (KV on GPU).
  "objective":"decode","ctx":32764,"vram_cap_mb":7750,"nkvo":false}
 {"kind":"candidate","ncmoe":24,"ot":null,"ngl":99,"ub":2048,"kv":"q8_0","ctx":32764,
  "fits":true,"resident_mb":7100,"ceiling_tps":31.2,"ceiling_basis":"ram-bandwidth"}
-{"kind":"measure","candidate_id":1,"order":3,"phase":"load|warmup|run","run":2,
+{"kind":"measure","candidate_id":1,"order":3,"phase":"load|warmup|run|prefill","run":2,
  "ttft_ms":840,"decode_tps":28.9,"prefill_tps":410,"load_s":41.2,
  "vram_peak_mb":7412,"clock_avg_mhz":1305,"throttle":false}
 ```

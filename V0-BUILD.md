@@ -4,11 +4,20 @@ Build contract for v0. Spec: `ARCHITECTURE.md` (see Phasing). This doc defines
 the interfaces that four parallel coding tasks (A–D) implement against; the
 integrating agent writes `cli.py` afterwards.
 
+Revision history:
+- r2 (post Task B review): `--cache-ram` corrected to `-nkvo` (KV-offload
+  lever); Stage 2 resident formula fixed (k / L−k); exact ggml KV block sizes.
+- r3 (post A–D first-delivery review): tensor records gain `dims`; run header
+  gains `port`; measure phase enum gains `prefill` (long-prompt probe);
+  `run_candidate` gains `prefill_prompt`; prefill objective sourced from
+  probe records; head_dim cross-check + dense-model rejection added to Task B;
+  `ignore_eos` added to Task C.
+
 ## v0 scope (from ARCHITECTURE.md phasing)
 
 - ncmoe × ub × KV frontier enumeration (analytic pruning before any model load)
 - benchmark protocol: warmup discarded, N runs, cooldown, clock sampling,
-  **interleaved candidate ordering**
+  **interleaved candidate ordering**, long-prompt prefill probe
 - Pareto report + `results.jsonl` with run metadata (multi-shard sha256 /
   engine commit / machine snapshot)
 - `-nkvo` (no KV offload) fixed to one setting per run (default off),
@@ -38,7 +47,8 @@ integrating agent writes `cli.py` afterwards.
   parsing). Reuse their *approach*, not their code.
 - Real GGUFs for testing (read-only):
   `/home/rssndr/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`
-  (2-shard MoE) and `/home/rssndr/models/*.gguf` (single-file models).
+  (2-shard MoE, **has shared experts → Task B must reject it**) and
+  `/home/rssndr/models/*.gguf` (single-file models).
 - **Verified pre-v0 (llama.cpp `common/arg.cpp`):** `--cache-ram N` is the
   server *prompt* cache, NOT KV spill; the KV-to-CPU lever is
   `-nkvo`/`--no-kv-offload` (bool, all-or-nothing). `-ncmoe N` keeps the
@@ -93,17 +103,23 @@ your final reply.
   "next_predict_count": 0,
   "tensors": [
     {"name": "blk.0.ffn_gate_exps.weight", "layer": 0, "group": "expert",
-     "ggml_type": "iq4_xs", "ggml_type_id": 21, "nelements": 123,
-     "n_bytes": 456, "shard": 0}
+     "ggml_type": "iq4_xs", "ggml_type_id": 21, "dims": [512, 256, 128],
+     "nelements": 123, "n_bytes": 456, "shard": 0}
   ]
 }
 ```
 
 - `group` ∈ `{"embd","attn","expert","shared_expert","other"}`; `layer` =
   block index or null.
-- Missing optional keys (e.g. `expert_latent_length`) → null, not absent.
+- `dims` = the GGUF dimension array (ne[0] fastest-varying) — included so
+  Task B can cross-check `head_dim` against attention tensor shapes.
+- Missing optional keys (e.g. `expert_latent_length`) → null, not absent;
+  absent count keys that semantically mean zero (`expert_count`,
+  `expert_used_count`, `expert_shared_feed_forward_length`,
+  `next_predict_count`) → 0.
 - Unknown architecture / ggml type / unclassifiable tensor name →
-  `ModelError`.
+  `ModelError`. Tensor names that look expert-ish (contain `exps`) but match
+  no known expert pattern must raise, not fall through to `other`.
 - `combined_sha256` = sha256 of the concatenated hex shard hashes (define
   exactly in the code docstring).
 
@@ -140,7 +156,8 @@ Run header (written once by cli):
  "engine": {"bin": "...", "commit": "..."},
  "machine": {"hwprobe": {"...": "..."} },
  "objective": "decode", "ctx": 32764, "vram_cap_mb": 7750, "nkvo": false,
- "runs": 3, "cooldown_s": 20, "ub_grid": [1024, 2048, 4096], "kv_grid": ["q8_0"]}
+ "port": 8181, "runs": 3, "cooldown_s": 20,
+ "ub_grid": [1024, 2048, 4096], "kv_grid": ["q8_0"]}
 ```
 
 Candidate record: `{"kind": "candidate", ...same fields as Interface 2...}`.
@@ -149,14 +166,20 @@ Measure record:
 
 ```json
 {"kind": "measure", "candidate_id": 1, "order": 3,
- "phase": "load|warmup|run", "run": 2,
+ "phase": "load|warmup|run|prefill", "run": 2,
  "ttft_ms": 840.0, "decode_tps": 28.9, "prefill_tps": 410.0, "load_s": 41.2,
  "vram_peak_mb": 7412, "clock_avg_mhz": 1305.0, "throttle": false,
  "error": null}
 ```
 
 - `phase "load"`: emitted once per candidate server start, carries `load_s`.
-- `order` = position in the executed plan (interleaving evidence).
+- `phase "prefill"`: emitted once per candidate when a prefill prompt is
+  configured — a long-prompt probe (`n_predict=1`) carrying `prefill_tps`
+  (server `prompt_per_second`) and `ttft_ms`. This is the spec's ~15k-token
+  prefill measurement; the short-prompt `prefill_tps` on `run` records is
+  NOT a substitute.
+- `order` = position in the executed plan (interleaving evidence); the cli
+  fills it from the `make_order` plan.
 - Nulls allowed when a metric couldn't be sampled; `error` set on failed runs.
 
 ## Module signatures (stubs exist in `src/moe_pick/`)
@@ -182,7 +205,10 @@ Measure record:
   `nvidia-smi`; degrades to nulls (recorded) if unavailable
 - `parse_timings(completion_response: dict) -> dict`
 - `make_order(candidate_ids: list[int], strategy="interleaved"|"sequential"|"random", rounds=2, seed=0) -> list[int]` — pure function
-- `run_candidate(server: Server, candidate: dict, *, runs: int, cooldown_s: float, clock_sampler=None) -> list[dict]` — load + warmup + N run records
+- `run_candidate(server: Server, candidate: dict, *, runs: int, cooldown_s: float, clock_sampler=None, prefill_prompt: str | None = None) -> list[dict]`
+  — load + warmup + optional prefill probe + N run records. The cli calls
+  this once per plan visit (a "battery": one server start, warmup, probe,
+  N runs) and fills `order` from the plan.
 
 `report.py` (D):
 - `class ReportError(Exception)`
@@ -190,23 +216,32 @@ Measure record:
 - `pareto_front(candidates: dict, measures: list[dict], objective: str) -> list[int]`
 - `fmt_command(candidate: dict, *, model_path: str, engine_bin: str, port: int, ctx: int, nkvo: bool = False) -> str`
 - `write_report(results_path: str, out_md: str, objective: str) -> list[int]`
+  — reads `port` and `nkvo` from the run header for the recommended command.
 
 ## Pareto objectives (Task D)
 
 Per candidate, aggregate `phase=="run"` measures by **median** (decode_tps,
 ttft_ms, prefill_tps, vram_peak_mb); `load_s` from the `phase=="load"`
-record. Metric directions per objective:
+record; probe `prefill_tps`/`ttft_ms` from `phase=="prefill"` records when
+present. Metric directions per objective:
 
 - `decode`: max decode_tps, min vram_peak_mb
 - `balanced`: max decode_tps, min ttft_ms, min vram_peak_mb
-- `prefill`: max prefill_tps, min ttft_ms, min vram_peak_mb
+- `prefill`: max prefill_tps **from the phase="prefill" probe records**
+  (a candidate with no probe record is ineligible for this objective, reason
+  "no prefill probe"), min ttft_ms, min vram_peak_mb
 - `load`: min load_s, min vram_peak_mb, max decode_tps
 
 Dominance: A dominates B iff no worse on every metric and strictly better on
 ≥1. Front = non-dominated candidates with ≥1 successful run; all others
-listed with a reason (dominated / no successful runs / pruned infeasible).
-KV=q4_0 candidates carry a quality-caveat label in the report. The default
-objective is labelled as a guess.
+listed with a reason (dominated / no successful runs / pruned infeasible /
+missing metrics / no prefill probe). Null-metric policy: null samples are
+skipped in medians; a candidate whose objective metric is null in every
+successful run is ineligible ("missing metrics") — dominance cannot be
+evaluated honestly. KV=q4_0 candidates carry a quality-caveat label in the
+report. The default objective is labelled as a guess. The report's
+prefill t/s column shows the probe value when present, else the run-record
+median (labelled).
 
 ## GGUF format notes (Task A; verify against llama.cpp source)
 
@@ -220,7 +255,7 @@ objective is labelled as a guess.
 - Tensor info: name string, n_dimensions uint32, dimensions uint64[]
   (ne[0] = fastest-varying), ggml_type uint32, offset uint64 (from data
   start; data start aligned to `general.alignment`, default 32).
-- `n_bytes = ceil(nelements / type_block_size) * type_bytes` — type table
+- `n_bytes = ceil(nelements / type_block_size) * type_size` — type table
   from the ggml source (`ggml/include/ggml.h` enum + type traits), NOT from
   memory.
 - Metadata keys are prefixed: `general.architecture`,
@@ -251,47 +286,67 @@ block_count, ctx, and the **exact ggml block sizes** for kv_type (from
 ggml source, e.g. q8_0 = 34 B / 32 elems, q4_0 = 18 B / 32 elems incl. the
 fp16 scale — NOT rounded 1 / 0.5 B/elem). Budget: GPU_resident + KV_vram +
 margin ≤ VRAM cap, where KV_vram = KV_bytes, or 0 when `nkvo=True` (KV on
-CPU). v0: raise `PlacementError` on shared experts
-(`expert_shared_feed_forward_length` > 0) or latent experts
-(`expert_latent_length` not null) — fail loudly per spec. Verify flag
-semantics against the llama.cpp source. Tests: synthetic model dicts;
-frontier monotonicity (GPU-resident bytes non-increasing as ncmoe k grows;
-if k fits then k+1 fits); KV bytes sanity vs hand computation; nkvo
-excludes KV from the VRAM budget; margin handling; canonical flags. Done:
-unittest passes.
+CPU; note it in the candidate record). **Cross-check `head_dim` against the
+attention tensor shapes** (e.g. attn_k output dim / head_count_kv) using the
+`dims` field — on mismatch raise `PlacementError` (fail loudly; a real
+gemma4 file was observed with key_length=512 vs shapes implying 256).
+**Dense models** (`expert_count` == 0 or no expert-group tensors) →
+`PlacementError` ("not an MoE model"). Document assumptions: KV rows
+assumed block-aligned (n_embd_k_gqa % blck == 0), single sequence
+(`-np 1`), compute buffer folded into the margin. v0: raise
+`PlacementError` on shared experts (`expert_shared_feed_forward_length` > 0)
+or latent experts (`expert_latent_length` not null). Verify flag semantics
+against the llama.cpp source. Tests: synthetic model dicts; frontier
+monotonicity; KV bytes sanity vs hand computation; nkvo excludes KV from
+the VRAM budget; head_dim mismatch → PlacementError; dense → PlacementError;
+margin handling; canonical flags. Done: unittest passes.
 
 ### Task C — bench protocol (`bench.py` + `tests/test_bench.py`)
 
 Read the prior art first (paths above). Server lifecycle via subprocess
 (health poll `/health`, fixed port, per-candidate stderr log file, kill on
 stop, timeout → `BenchError`). Warmup discarded; N measured runs; cooldown
-between runs; `ClockSampler` thread polling `nvidia-smi` (clocks.sm +
+between requests; `ClockSampler` thread polling `nvidia-smi` (clocks.sm +
 memory.used + `nvidia-smi -q -d PERFORMANCE` clock-event-reasons for
 throttle) during each run. `parse_timings` from the llama-server completion
 response `timings` (verify the shape in engine-comparison/bench.py or the
-llama.cpp server source). `make_order`: pure function, strategies
-interleaved (A-B-A-B…) / sequential / random(seed). Tests: mocked
-subprocess + urllib (monkeypatch stdlib); `parse_timings` fixture shaped
-like a real response; `make_order` properties (each id appears exactly
-`rounds` times; interleaved minimizes adjacent repeats); cooldown honored
-with mocked clock; server-start failure → `BenchError`. No real server
-needed for unit tests. Done: unittest passes.
+llama.cpp server source). Completion payload includes `"ignore_eos": true`
+(uniform generation length across candidates — prior art does this).
+`make_order`: pure function, strategies interleaved (A-B-A-B…) / sequential /
+random(seed). **Prefill probe**: when `prefill_prompt` is passed to
+`run_candidate`, after the warmup issue one long-prompt request
+(`n_predict=1`) and emit a `phase="prefill"` record with `prefill_tps`
+(server `prompt_per_second`) and `ttft_ms`. Tests: mocked subprocess +
+urllib (monkeypatch stdlib); `parse_timings` fixture shaped like a real
+response; `make_order` properties; cooldown honored with mocked clock;
+server-start failure → `BenchError`; prefill probe record emitted when
+`prefill_prompt` is set (and not when None); `ignore_eos` present in the
+payload. No real server needed for unit tests. Done: unittest passes.
 
 ### Task D — report (`report.py` + `tests/test_report.py`)
 
 Per Interface 3 + signatures + Pareto objectives above. `fmt_command`
 produces a pasteable llama-server command line from the candidate's flags
-plus base flags (`-m`, `--port`, `-c`, `-nkvo` when set). `report.md` must
-contain: run metadata header (model identity, engine commit, machine,
-objective labelled as a guess when default), Pareto front table, dominated/
-excluded candidates with reasons, KV q4_0 quality-caveat labels, and the
-recommended pasteable llama-server command. Tests: synthetic
-results.jsonl; dominance edge cases (ties, missing runs, nulls); report
-section presence. Done: unittest passes.
+plus base flags (`-m`, `--port`, `-c`, `-nkvo` when set). `write_report`
+reads `port` and `nkvo` from the run header (default port 8181) for the
+recommended command. `report.md` must contain: run metadata header (model
+identity, engine commit, machine, objective labelled as a guess when
+default, ctx, VRAM cap, nkvo, port), Pareto front table (prefill column =
+probe value when present), dominated/excluded candidates with reasons
+(including "no prefill probe" for the prefill objective), KV q4_0
+quality-caveat labels, and the recommended pasteable llama-server command.
+Tests: synthetic results.jsonl; dominance edge cases (ties, missing runs,
+nulls, no-probe candidates under the prefill objective); report section
+presence. Done: unittest passes.
 
 ## Integration (main agent, after A–D)
 
-`cli.py` + `moe-pick` entry: argparse per the ARCHITECTURE CLI sketch →
-`load_model` → `enumerate_candidates` → write run header → `make_order` →
-execute plan (`Server` + `run_candidate` per step, cooldown) →
-`write_report`. Then an end-to-end smoke test.
+`cli.py` + `moe-pick` entry: argparse per the ARCHITECTURE CLI sketch
+(plus `--prefill-file` for the long-prompt probe text, `--port`) →
+`load_model` → `enumerate_candidates` → write run header (incl. port, nkvo,
+engine commit via `git -C <llama.cpp> rev-parse HEAD`, machine snapshot via
+hwprobe if available) → `make_order` → execute the plan as **battery
+visits**: each plan entry is one `run_candidate` call (one server start,
+warmup, optional prefill probe, N runs); the cli fills `order` on each
+emitted record from the plan position → `write_report`. Then an end-to-end
+smoke test.
