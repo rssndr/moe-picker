@@ -1,0 +1,96 @@
+# MoE flag picker — notes
+
+Design notes for the planned picker: given a MoE GGUF + VRAM cap + context
+goal, recommend the best llama.cpp flags. **Discussion stage, nothing
+built.** Detailed design: `ARCHITECTURE.md` (this folder).
+
+## The question
+
+For an MoE model on a VRAM-constrained machine (target: 8 GB VRAM laptop +
+32 GB RAM), which llama.cpp flags give the best *sustained* speed?
+Placement (`-ncmoe`/`-cmoe`/`-ngl`/`-ot`), batch (`-b`/`-ub`), KV quant,
+context, spec-decode.
+
+## Does anything like it exist?
+
+- *In the bench collection:* closest is `ctx256k-sweep.sh` — its fit stage
+  explores NCMOE under a VRAM cap and picks a winner with a single score
+  (`max(decode_tps + prefill_tps/100)`) plus "lowest fitting ncmoe". A
+  seed, not a picker: single objective, no run metadata, no thermal
+  discipline, Qwen4-flavored defaults. `engine-comparison` deliberately
+  avoids tuning flags ("let it place tensors").
+- *Upstream:* nothing. llama.cpp's `tools/tuning` is now a Metal *kernel*
+  tuner; the old serving-flag tuner is gone. No maintained community tool
+  known (not exhaustively verified).
+
+## Feasible? Very — arguably the highest-value gap for this machine.
+
+1. Search space is small and structured: tens-to-hundreds of configs,
+   mostly ordinal.
+2. Most candidates are prunable analytically before benchmarking: GGUF
+   metadata (`expert_count`, `expert_feed_forward_length`, `block_count`,
+   …) → resident/active bytes per placement → filter by VRAM cap + KV
+   headroom.
+3. The bandwidth-ceiling insight is the differentiator: experts in RAM ⇒
+   decode is RAM-bandwidth-bound, ceiling ≈ effective bandwidth ÷ active
+   bytes/token. Near the ceiling ⇒ "stop tuning, this is the wall".
+   (`hwprobe` reports bandwidth — but as a vendor/spec *estimate*; calibrate
+   if precision matters.)
+4. ~60% of the fit→bench→report loop already exists in ctx256k-sweep.
+
+## Honest difficulties
+
+- **Laptop thermals** — the big one. Burst vs sustained: cold-run benches
+  overfit to boost clocks; the "winner" becomes whichever config throttles
+  least. Needs multi-run medians, cooldown gaps, clock sampling, and
+  interleaved candidate ordering (A-B-A-B) — in the protocol since v0,
+  because retrofitting ordering later invalidates comparability.
+- **Objective ambiguity** — interactive decode ≠ agent prefill-heavy ≠
+  long-context batch. Without a stated goal the picker optimizes the wrong
+  thing. (Interface fix below.)
+- **`-ot` regex space is large** — restrict to known patterns (experts→CPU,
+  first-k/last-k layers), don't explore blindly.
+- **Flag churn** — `-cmoe`/`-ncmoe`/`--spec-draft-cpu-moe` are recent
+  additions; keep the probe thin, results as data.
+- **KV quant is not quality-neutral** — q4_0 KV changes output quality;
+  the report must state that, not hide it behind a speed number.
+- **Server telemetry vs raw ceiling** — llama-server t/s includes
+  HTTP/scheduling overhead; comparing it to a raw bandwidth ceiling
+  conflates protocol overhead with model efficiency. v1 cross-checks with
+  `llama-bench` pure decode before trusting "vs ceiling" ratios.
+- **Split GGUFs** — file identity must hash all shards in order; the
+  collection's own default model is 2-shard, so single-file sha256 is
+  ambiguous.
+- **`--cache-ram` interaction** — KV spill to RAM changes both the VRAM
+  budget and the RAM-bandwidth ceiling; v0 fixes one setting and records
+  it rather than adding it to the grid.
+- **Spec-decode multiplies the space** (draft placement too) — phase 2,
+  off by default.
+
+## Verdict
+
+A focused tool, not a research project: "given GGUF + VRAM cap + context
+goal → Pareto-optimal llama-server commands with measured medians and a
+bandwidth explanation." Weeks, not months. The modeling is arithmetic; the
+loop exists; the hard part (thermally honest measurement) is a discipline
+problem, already half-solved by separating fit from bench in the sweep.
+Pre-v0 review pass: interleaved ordering, multi-shard identity, and the
+server-overhead caveat moved into the v0 spec — cheap now, invalidating
+later.
+
+## Interface (contract with llmp)
+
+llmp (`~/projects/llmp`) is the *passive observation* project; this picker
+is the *active probing* side of the bench collection. Planned hand-offs
+(not built; llmp's side is in `~/projects/llmp/docs/deepening.md`):
+
+1. **Objective inputs (v3).** llmp's real context-length distribution and
+   prefill/decode balance become the picker's `--ctx` target and objective
+   weights. llmp says *what to optimize for*; the picker optimizes.
+2. **Shared record format (candidate).** llmp's JSONL as the collection-wide
+   results format, so passive sessions and active benches live in one
+   history.
+
+The picker consumes llmp data if present; it must work without it — v0–v2
+run on a default objective (decode-dominant), labelled in the report as a
+guess.

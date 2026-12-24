@@ -1,0 +1,240 @@
+# MoE flag picker — architecture sketch
+
+Draft design. **Nothing built yet.** Companion to `NOTES.md` (same folder).
+
+## Problem
+
+For an MoE GGUF model on a VRAM-constrained machine (target: laptop, e.g.
+8 GB VRAM + 32 GB RAM), which llama.cpp flags give the best *sustained*
+speed? The decision space:
+
+| Knob | Flags | Nature |
+|---|---|---|
+| Expert placement | `-ncmoe N` (first N layers' MoE weights on CPU), `-cmoe` (all), `-ngl`, `-ot '<pattern>=CPU/GPU'` | ordinal / pattern |
+| Batch | `-b`, `-ub` | small grid |
+| KV | `--cache-type-k`, `--cache-type-v` (q8_0/q4_0) | small grid, **not quality-neutral** |
+| KV overflow | `--cache-ram N` (KV spill to RAM) | changes VRAM budget **and** RAM-bandwidth ceiling; v0 fixes one setting, records it |
+| Context | `-c` | input, not free knob |
+| Loading | `--no-mmap`, `--mlock`, load-mode flags | affects load time, not decode |
+| Spec-decode | `--spec-type draft-mtp`, `--spec-draft-cpu-moe`, `--spec-draft-n-cpu-moe` | **phase 2** — multiplies the space |
+
+## Non-goals
+
+- Not a general hyperparameter optimizer (no Bayesian/ML search; the space
+  is small enough for frontier enumeration).
+- No quality measurement — speed only. Quality belongs to
+  `reasoning-overhead/` and the aios quality review. Exception: KV-quant
+  candidates must be *labelled* as quality-affecting in the report.
+- Model-specific anything — collection convention (model = argument).
+
+## Positioning among existing pieces
+
+- `ctx256k-sweep.sh` — the seed: fit→bench→report loop, NCMOE exploration
+  under VRAM cap. v0 of the picker is essentially this generalized: drop the
+  Qwen4 defaults, add Pareto + run metadata + thermal discipline.
+- `hwprobe` (`~/projects/hwprobe`) — machine facts: RAM, VRAM, memory kind,
+  `bandwidth_gb_s`. **Caveat:** hwprobe's bandwidth is a vendor/spec
+  *estimate* (bus width × clock). The ceiling model needs effective
+  bandwidth; optionally calibrate with a simple stream/memcpy test before
+  trusting ceilings quantitatively.
+- `llmp` (`~/projects/llmp`) — future input: real context-length
+  distribution → `--ctx` target; real prefill/decode balance → objective
+  weights. Not a v0 dependency.
+- `engine-comparison/bench.py` — telemetry-parsing prior art (llama-server
+  timings, OpenAI usage shapes); reuse its parsing approach, not its code.
+
+## Pipeline
+
+```
+ingest → placement model → ceiling prediction → benchmark protocol → analysis/report
+ (1)         (2)                (3)                   (4)                 (5)
+```
+
+### Stage 1 — Ingest
+
+- GGUF path → metadata. Relevant keys (verified present in llama.cpp src):
+  `block_count`, `expert_count`, `expert_feed_forward_length`,
+  `expert_shared_feed_forward_length`, `expert_latent_length` (MLA-style
+  models), `context_length`, attention head counts, `next_predict_count`
+  (MTP). Tooling: `examples/gguf/gguf.cpp` (dump tool, buildable) or a small
+  python gguf parser; llama-server's load log also dumps metadata.
+- **File identity:** sha256 of the GGUF (cached next to the file, e.g.
+  `<name>.gguf.sha256`). **Split models:** hash every shard in order
+  (`-0000N-of-M` naming); identity = shard list + per-shard hashes +
+  combined hash. GGUFs get re-uploaded/re-quantized under the same
+  name; without this, cross-run comparisons are dishonest.
+- Engine identity: binary path + git commit of the llama.cpp build.
+- Machine: hwprobe output snapshot (RAM/VRAM/bandwidth estimate).
+- **Fail loudly on unknown architectures** (no expert_latent_length, shared
+  experts, unusual layer mixes) rather than guessing byte math.
+
+### Stage 2 — Placement model (analytic, no execution)
+
+Per-layer byte accounting from metadata × quant size:
+
+- `attn_bytes(L)` — attention + norms + embeddings for one layer
+- `expert_bytes(L)` — all expert weights for one layer
+  (active portion = top-k experts; resident portion = all of them)
+
+Candidate parameterization (restricted, not blind `-ot` exploration):
+
+- `ncmoe = k` for k ∈ {0, …, L} — the primary axis
+- `-ot` variants: experts→CPU with ngl full / ngl partial (equivalent views;
+  normalize to one canonical form to avoid duplicate candidates)
+- cross product with `ub` grid and KV grid
+
+Budget check per candidate:
+
+```
+resident(k) = k·expert_bytes + (L−k)·attn_bytes + attn_all_GPU_part + vocab
+KV_bytes(ctx, kv_type) = f(heads, head_dim, layers, ctx, quant)
+fits(k) ⟺ resident(k) + KV_bytes + compute_buf + margin ≤ VRAM_cap
+```
+
+`--cache-ram N` spills KV to RAM: the VRAM budget drops by the spilled
+amount, but RAM-resident KV is read every token → counts against the
+RAM-bandwidth ceiling (stage 3). v0 fixes one cache-ram setting per run and
+records it in the run metadata rather than adding it to the grid.
+
+Output: feasible frontier `k ∈ [0..L]` (plus ub/KV cross products that fit).
+This prunes most of the grid *before* any model is loaded — the expensive
+part of benchmarking is load time, so pruning is where the value is.
+
+### Stage 3 — Ceiling prediction (bandwidth model)
+
+For each feasible candidate, predict the decode ceiling:
+
+- **Experts in RAM:** `ceiling ≈ BW_ram_effective / active_bytes_per_token`
+  where active_bytes = top-k experts × expert size + attention bytes touched.
+  Decode is RAM-bandwidth-bound; this is a hard wall.
+- **Experts in VRAM:** ceiling ≈ min(VRAM-bandwidth bound, compute bound at
+  small batch) — usually not binding at batch 1; the wall is elsewhere
+  (capacity → more CPU experts → back to case 1).
+- Mixed placements interpolate.
+
+**Calibration** (`--calibrate-bandwidth`, v1): prefer a *weight-streaming*
+calibration — time a full pass over the model's weights (e.g. a
+CPU-resident load or one-token decode) and derive effective bandwidth from
+bytes moved / time — over a synthetic stream/memcpy test. mmap page-fault
+access patterns and hybrid P/E-core scheduling make synthetic bandwidth
+unrepresentative of real expert-weight reads.
+
+Uses:
+
+1. **Prune** (v1, **opt-in** via `--prune-by-ceiling`, default off):
+   candidates whose ceiling can't beat the best *measured* value by a
+   margin never get benched. Opt-in until calibration establishes the
+   model's error bars — an optimistic ceiling must never silently prune
+   the actual winner.
+2. **Explain**: every measured number gets a "vs ceiling: 92% — bandwidth-
+   bound" annotation.
+3. **The verdict that matters**: when the best config sits near its ceiling,
+   the tool says *"stop tuning — this is the wall; the only lever left is a
+   smaller quant or more VRAM."* A pure bench loop can never say this.
+
+### Stage 4 — Benchmark protocol (the hard part)
+
+Per candidate:
+
+- **Candidate ordering** — interleaved or randomized (A-B-A-B), never
+  all-A-then-all-B: thermal drift over a long session otherwise confounds
+  every comparison. Non-optional since v0; retrofitting it later would
+  invalidate comparability with earlier runs.
+- **Warm-up run discarded** (page cache, JIT/compile, clock ramp).
+- **N measured runs, take median** (default N=3–5).
+- **Thermal discipline** — laptop-specific, non-optional:
+  - cooldown gap between runs (configurable, default ~20 s) or
+  - sample clocks/power during runs (`nvidia-smi dmon`/`nvidia-smi -q -d
+    CLOCK,PERFORMANCE`) and record `throttle: bool`, `clock_avg_mhz`;
+  - report *sustained* figures, flag burst-only wins.
+  Without this, the "winner" is whichever config throttles least.
+- Fixed prompt set: decode = short prompt × long generation; prefill = large
+  text (the `engine-comparison/prefill.txt` pattern, ~15k tokens).
+- Telemetry from llama-server (`timings.*` in response / `/props`), parsed
+  like `engine-comparison/bench.py` does. **Caveat (v1):** server t/s
+  includes HTTP/scheduling overhead, so "measured vs ceiling" conflates
+  protocol overhead with model efficiency — cross-check against
+  `llama-bench` pure decode during v1 calibration before trusting the ratio.
+- **Load time measured separately** from decode (page-cache state makes load
+  cost bimodal; cold-start fans care about it, sustained-decode fans don't —
+  report both, don't mix).
+- Kill/relaunch server per candidate (state hygiene); fixed port; log server
+  stderr per candidate (OOMs and placement warnings land there).
+
+### Stage 5 — Analysis & report
+
+- **Pareto front** over: decode t/s × peak VRAM × TTFT (× load time).
+  Report the front, not a single winner; let the user pick by stated
+  objective (`--objective decode|balanced|prefill|load`).
+- **Bandwidth-bound verdict** per Pareto point (measured vs predicted
+  ceiling, stage 3).
+- **KV-quant honesty:** every q4_0-KV candidate carries a quality caveat in
+  the report.
+- **Run metadata header** in every output (see data model) → future
+  `diff runA runB` across builds/models/flags becomes possible (the
+  collection-wide gap: no run metadata today).
+- Output: `report.md` (human) + `results.jsonl` (machine) + the recommended
+  llama-server command line, pasteable.
+
+## CLI sketch (draft — names will move)
+
+```
+moe-pick --model FILE.gguf --vram-cap 7750 --ctx 32764 \
+         [--engine-bin ~/llama.cpp/build/bin] \
+         [--ub "1024 2048 4096"] [--kv "q8_0 q4_0"] \
+         [--runs 5] [--cooldown 20] \
+         [--objective decode|balanced|prefill|load] \
+         [--no-spec] [--calibrate-bandwidth] [--prune-by-ceiling] [--json out.jsonl]
+```
+
+Defaults: objective=decode, no spec-decode (phase 2), KV=q8_0 only unless
+asked (quality caveat), calibration off (hwprobe estimate used, labelled),
+ceiling pruning off (opt-in, v1).
+
+## Data model (results.jsonl sketch)
+
+```jsonc
+{"kind":"run","ts":"...","model":{"path":"...","sha256":"...","shards":[...],"name":"..."},
+ "engine":{"bin":"...","commit":"..."},"machine":{"hwprobe_snapshot":{...}},
+ "objective":"decode","ctx":32764,"vram_cap_mb":7750,"cache_ram_mb":0}
+{"kind":"candidate","ncmoe":24,"ot":null,"ngl":99,"ub":2048,"kv":"q8_0","ctx":32764,
+ "fits":true,"resident_mb":7100,"ceiling_tps":31.2,"ceiling_basis":"ram-bandwidth"}
+{"kind":"measure","candidate_id":1,"order":3,"phase":"load|warmup|run","run":2,
+ "ttft_ms":840,"decode_tps":28.9,"prefill_tps":410,"load_s":41.2,
+ "vram_peak_mb":7412,"clock_avg_mhz":1305,"throttle":false}
+```
+
+## Risks / open questions
+
+1. **Thermal noise** — biggest measurement threat; protocol above is the
+   mitigation (medians, cooldown, clock sampling, interleaved ordering),
+   but on a 3070 Ti laptop in a thin chassis even medians can drift over a
+   long session. Interleaved candidate ordering is in the v0 protocol for
+   exactly this reason.
+2. **Flag churn** — -cmoe/-ncmoe/-cmoed/-ncmoed are recent additions; the
+   tool will rot against llama.cpp releases. Keep the probe layer thin,
+   results as data, version-pin knowledge in the run record.
+3. **Shared/latent experts** — `expert_shared_feed_forward_length` and
+   `expert_latent_length` (MLA-style) change the byte math; handle per
+   architecture or fail loudly (stage 1).
+4. **mmap/mlock effects** — placement interacts with loading strategy; v0
+   fixes one loading strategy (default), notes it in the run record.
+5. **Objective ambiguity** — v0 default (decode-dominant) is a guess; v3
+   replaces it with llmp-derived weights from real usage.
+6. **Multi-GPU / unified memory** — out of scope for v0; the byte math
+   assumes one CUDA device + system RAM. hwprobe detects unified memory;
+   fail loudly there too rather than model it wrong.
+
+## Phasing
+
+- **v0** — generalize ctx256k-sweep: ncmoe × ub × KV frontier enumeration,
+  Pareto report, run metadata (multi-shard sha256/commit/machine), thermal
+  protocol **with interleaved candidate ordering**. No ceiling model yet.
+- **v1** — bandwidth ceiling model + weight-streaming calibration test +
+  bandwidth-bound verdicts + **opt-in** candidate pruning by ceiling
+  (`--prune-by-ceiling`) + llama-bench cross-check of server telemetry.
+- **v2** — spec-decode interaction (draft placement: -cmoed/-ncmoed, MTP
+  `next_predict_count` aware).
+- **v3** — llmp-driven objective: real context distribution → ctx target;
+  prefill/decode balance → objective weights; results.jsonl becomes the
+  collection-wide record format (see NOTES.md, Interface section).
