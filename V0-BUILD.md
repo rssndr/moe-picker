@@ -12,6 +12,10 @@ Revision history:
   `run_candidate` gains `prefill_prompt`; prefill objective sourced from
   probe records; head_dim cross-check + dense-model rejection added to Task B;
   `ignore_eos` added to Task C.
+- r4 (v0.1, shared experts): shared-expert bytes are always GPU-resident
+  under -ncmoe/-cmoe (the override regex covers routed `*_exps` only —
+  verified `common/common.h:1330`); Task B includes them in the resident
+  base instead of raising; latent experts still fail loudly.
 
 ## v0 scope (from ARCHITECTURE.md phasing)
 
@@ -144,7 +148,8 @@ One JSON object per line (`candidates.jsonl`):
 - Infeasible candidates are still emitted with `fits: false` and empty
   `flags` (the report shows what was pruned and why).
 - `resident_bytes` = GPU-resident bytes = `(L−k)·expert_bytes + attn +
-  embd + other` (first k layers' experts on CPU under `-ncmoe k`).
+  embd + other + shared_expert` (first k layers' *routed* experts on CPU
+  under `-ncmoe k`; shared experts stay on GPU for every k).
 
 ## Interface 3 — results.jsonl records (Task C writes; Task D reads)
 
@@ -293,9 +298,13 @@ gemma4 file was observed with key_length=512 vs shapes implying 256).
 **Dense models** (`expert_count` == 0 or no expert-group tensors) →
 `PlacementError` ("not an MoE model"). Document assumptions: KV rows
 assumed block-aligned (n_embd_k_gqa % blck == 0), single sequence
-(`-np 1`), compute buffer folded into the margin. v0: raise
-`PlacementError` on shared experts (`expert_shared_feed_forward_length` > 0)
-or latent experts (`expert_latent_length` not null). Verify flag semantics
+(`-np 1`), compute buffer folded into the margin. Shared experts (v0.1): do
+NOT raise — `ffn_*_shexp` tensors are not covered by the -ncmoe/-cmoe
+override (`LLM_FFN_EXPS_REGEX` matches routed `*_exps` only, verified
+`common/common.h:1330`), so add shared_expert-group bytes to the
+always-GPU-resident base for every k. Latent experts
+(`expert_latent_length` not null) still raise `PlacementError`. Verify flag
+semantics
 against the llama.cpp source. Tests: synthetic model dicts; frontier
 monotonicity; KV bytes sanity vs hand computation; nkvo excludes KV from
 the VRAM budget; head_dim mismatch → PlacementError; dense → PlacementError;

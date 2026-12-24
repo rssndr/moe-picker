@@ -67,6 +67,12 @@ context, spec-decode.
   Pre-v0 correction, verified in llama.cpp `common/arg.cpp`: `--cache-ram N`
   is the server *prompt* cache, not KV spill; the KV-to-CPU lever is
   `-nkvo`/`--no-kv-offload`.
+- **Shared experts** — every MoE model in the collection has them
+  (qwen35moe/qwen4exp, shared_ffn=512), so v0's fail-loudly rejected all
+  real models. Verified in llama.cpp source: the -ncmoe/-cmoe override
+  regex matches routed `*_exps` only, so shared experts stay on GPU —
+  v0.1 adds their bytes to the always-resident base. Latent (MLA) experts
+  still fail loudly.
 - **Spec-decode multiplies the space** (draft placement too) — phase 2,
   off by default.
 

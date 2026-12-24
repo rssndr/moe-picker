@@ -89,10 +89,18 @@ verified against llama.cpp `common/arg.cpp:2803`):
 
 ```
 GPU_resident(k) = (L−k)·expert_bytes + attn_all_layers + embd + vocab
+                  + shared_expert_bytes   (always GPU, any k — see note)
 KV_bytes(ctx, kv_type) = f(heads_kv, head_dim, layers, ctx, quant)
 fits(k) ⟺ GPU_resident(k) + KV_vram + compute_buf + margin ≤ VRAM_cap
    KV_vram = KV_bytes, or 0 under -nkvo (KV kept on CPU)
 ```
+
+**Shared experts (v0.1):** `ffn_*_shexp` tensors are *not* covered by the
+`-ncmoe`/`-cmoe` CPU override — `LLM_FFN_EXPS_REGEX` matches routed `*_exps`
+only (verified: llama.cpp `common/common.h:1330`) — so shared experts stay
+GPU-resident for every k and their bytes join the always-resident base.
+They are also always *active* (relevant to the v1 ceiling, not the v0
+budget). Latent/MLA experts (`expert_latent_length`) still fail loudly.
 
 `-nkvo` (no KV offload) keeps the entire KV cache on CPU: the VRAM budget
 drops by the full KV_bytes, but RAM-resident KV is read every token →
@@ -220,9 +228,11 @@ ceiling pruning off (opt-in, v1), nkvo off (KV on GPU).
 2. **Flag churn** — -cmoe/-ncmoe/-cmoed/-ncmoed are recent additions; the
    tool will rot against llama.cpp releases. Keep the probe layer thin,
    results as data, version-pin knowledge in the run record.
-3. **Shared/latent experts** — `expert_shared_feed_forward_length` and
-   `expert_latent_length` (MLA-style) change the byte math; handle per
-   architecture or fail loudly (stage 1).
+3. **Shared/latent experts** — shared experts handled since v0.1 (stay
+   GPU-resident under -ncmoe; bytes in the always-resident base, verified
+   against `LLM_FFN_EXPS_REGEX`). Latent/MLA experts
+   (`expert_latent_length`) still change the byte math fundamentally —
+   fail loudly (stage 1).
 4. **mmap/mlock effects** — placement interacts with loading strategy; v0
    fixes one loading strategy (default), notes it in the run record.
 5. **Objective ambiguity** — v0 default (decode-dominant) is a guess; v3
@@ -236,6 +246,9 @@ ceiling pruning off (opt-in, v1), nkvo off (KV on GPU).
 - **v0** — generalize ctx256k-sweep: ncmoe × ub × KV frontier enumeration,
   Pareto report, run metadata (multi-shard sha256/commit/machine), thermal
   protocol **with interleaved candidate ordering**. No ceiling model yet.
+- **v0.1** — shared-expert support: `ffn_*_shexp` bytes always GPU-resident
+  under -ncmoe/-cmoe (override regex covers routed experts only), added to
+  the resident base; unblocks the collection's qwen35moe/qwen4exp models.
 - **v1** — bandwidth ceiling model + weight-streaming calibration test +
   bandwidth-bound verdicts + **opt-in** candidate pruning by ceiling
   (`--prune-by-ceiling`) + llama-bench cross-check of server telemetry.
