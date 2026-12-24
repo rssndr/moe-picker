@@ -32,6 +32,24 @@ def _resolve_engine_bin(engine_bin: str) -> str:
     return engine_bin
 
 
+def _engine_version(engine_bin: str):
+    """`llama-server --version` output (first line), else None.
+
+    Recorded alongside the git commit: distro binaries have no git commit,
+    and the version string is what reveals build mismatches (e.g. benchmarking
+    a Debug build while daily-driving a release build).
+    """
+    resolved = _resolve_engine_bin(engine_bin)
+    try:
+        res = subprocess.run([resolved, "--version"], capture_output=True,
+                             text=True, timeout=15)
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip().splitlines()[0]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
 def _engine_commit(engine_bin: str):
     """git commit of the repo containing the engine binary, else None."""
     resolved = _resolve_engine_bin(engine_bin)
@@ -138,7 +156,8 @@ def main(argv=None) -> int:
         "kind": "run", "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "model": {"path": model["path"], "identity": model["identity"],
                   "architecture": model["architecture"]},
-        "engine": {"bin": engine_bin, "commit": _engine_commit(engine_bin)},
+        "engine": {"bin": engine_bin, "commit": _engine_commit(engine_bin),
+                   "version": _engine_version(engine_bin)},
         "machine": {"hwprobe": _machine_snapshot(args.hwprobe_bin)},
         "objective": args.objective, "ctx": args.ctx,
         "vram_cap_mb": args.vram_cap, "nkvo": args.nkvo, "port": args.port,

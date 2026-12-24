@@ -66,6 +66,7 @@ class TestCliFitOnly(unittest.TestCase):
         with mock.patch.object(cli, "load_model",
                                return_value=model or _synthetic_model()), \
              mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
              mock.patch.object(cli, "_machine_snapshot", return_value=None):
             rc = cli.main(argv)
         return rc, tmp.name
@@ -81,6 +82,7 @@ class TestCliFitOnly(unittest.TestCase):
         self.assertEqual(kinds.count("candidate"), 5 * 2 * 1)  # k in 0..4 x 2 ub x 1 kv
         header = records[0]
         self.assertEqual(header["engine"]["commit"], "abc123")
+        self.assertEqual(header["engine"]["version"], "v-test")
         self.assertEqual(header["nkvo"], False)
         self.assertEqual(header["port"], 8181)
         report = os.path.join(out_dir, "report.md")
@@ -114,6 +116,7 @@ class TestCliFitOnly(unittest.TestCase):
         with mock.patch.object(cli, "load_model",
                                return_value=_synthetic_model()), \
              mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
              mock.patch.object(cli, "_machine_snapshot", return_value=None), \
              mock.patch.object(cli, "Server") as MockServer, \
              mock.patch.object(cli, "ClockSampler"), \
@@ -141,6 +144,7 @@ class TestCliFitOnly(unittest.TestCase):
         with mock.patch.object(cli, "load_model",
                                side_effect=ModelError("unknown arch")), \
              mock.patch.object(cli, "_engine_commit", return_value=None), \
+             mock.patch.object(cli, "_engine_version", return_value=None), \
              mock.patch.object(cli, "_machine_snapshot", return_value=None):
             rc = cli.main(["--model", "/fake/x.gguf", "--vram-cap", "8192",
                            "--ctx", "4096", "--out-dir", tmp.name, "--fit-only"])
