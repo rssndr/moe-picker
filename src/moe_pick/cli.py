@@ -21,9 +21,19 @@ from .report import write_report, ReportError
 OBJECTIVES = ("decode", "balanced", "prefill", "load")
 
 
+def _resolve_engine_bin(engine_bin: str) -> str:
+    """Resolve to an explicit path: dir -> dir/llama-server, bare name -> PATH lookup."""
+    if os.path.isdir(engine_bin):
+        return os.path.join(engine_bin, "llama-server")
+    if os.path.sep not in engine_bin:
+        return shutil.which(engine_bin) or engine_bin
+    return engine_bin
+
+
 def _engine_commit(engine_bin: str):
     """git commit of the repo containing the engine binary, else None."""
-    path = engine_bin if os.path.isdir(engine_bin) else os.path.dirname(os.path.abspath(engine_bin))
+    resolved = _resolve_engine_bin(engine_bin)
+    path = resolved if os.path.isdir(resolved) else os.path.dirname(os.path.abspath(resolved))
     try:
         rev = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"],
                              capture_output=True, text=True, timeout=10)
@@ -114,11 +124,12 @@ def main(argv=None) -> int:
         print(f"moe-pick: placement failed: {e}", file=sys.stderr)
         return 2
 
+    engine_bin = _resolve_engine_bin(args.engine_bin)
     run_header = {
         "kind": "run", "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "model": {"path": model["path"], "identity": model["identity"],
                   "architecture": model["architecture"]},
-        "engine": {"bin": args.engine_bin, "commit": _engine_commit(args.engine_bin)},
+        "engine": {"bin": engine_bin, "commit": _engine_commit(engine_bin)},
         "machine": {"hwprobe": _machine_snapshot(args.hwprobe_bin)},
         "objective": args.objective, "ctx": args.ctx,
         "vram_cap_mb": args.vram_cap, "nkvo": args.nkvo, "port": args.port,
@@ -152,7 +163,7 @@ def main(argv=None) -> int:
                 cand = dict(by_id[cid])
                 cand["log_path"] = os.path.join(
                     logs_dir, f"candidate-{cid}-visit-{order}.log")
-                server = Server(args.engine_bin, model["path"], port=args.port,
+                server = Server(engine_bin, model["path"], port=args.port,
                                 base_flags=base_flags)
                 try:
                     records = run_candidate(
