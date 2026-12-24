@@ -11,6 +11,7 @@ module interfaces: `V0-BUILD.md`.
   [--engine-bin ~/projects/llama.cpp/build/bin] \
   [--ub "1024 2048 4096"] [--kv "q8_0 q4_0"] \
   [--runs 3] [--cooldown 20] [--rounds 2] [--nkvo] \
+  [--n-predict 256] [--extra-flags "-fa on -b 4096"] \
   [--objective decode|balanced|prefill|load] \
   [--prefill-file ~/projects/bench/engine-comparison/prefill.txt] \
   [--limit N] [--fit-only] [--out-dir DIR] [--margin-mb 512]
@@ -22,6 +23,16 @@ recommended command), `logs/` (per-candidate server stderr).
 
 `--fit-only` enumerates the feasible frontier and writes the report without
 loading any model — useful for checking pruning before spending load time.
+
+**Protocol honesty:** absolute t/s numbers are only comparable within the
+same protocol. Generation length (`--n-predict`, default 64) matters a lot —
+short generations understate sustained speed because per-run fixed overheads
+(CUDA graph capture, request setup) don't amortize. Loading strategy
+(`--extra-flags "--load-mode none"` etc.), `-fa`, and `-b` also change
+absolute numbers. The run header records all of these (`bench.n_predict`,
+`bench.extra_flags`, `margin_mb`, …) so runs stay comparable and
+honest. To reproduce real-world usage numbers, match your usual flags via
+`--extra-flags` and use a realistic `--n-predict`.
 
 ## Pipeline
 

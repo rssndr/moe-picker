@@ -164,6 +164,12 @@ Per candidate:
   Without this, the "winner" is whichever config throttles least.
 - Fixed prompt set: decode = short prompt × long generation; prefill = large
   text (the `engine-comparison/prefill.txt` pattern, ~15k tokens).
+- **Generation length is first-order** (learned from live benchmarking):
+  short generations (64 tokens) understate sustained t/s because per-run
+  fixed overheads (CUDA graph capture, request setup) don't amortize.
+  `--n-predict` controls it; the run header records it (`bench.n_predict`)
+  so absolute numbers stay comparable. Loading strategy and `-fa`/`-b` are
+  passed through `--extra-flags` and recorded (`bench.extra_flags`).
 - Telemetry from llama-server (`timings.*` in response / `/props`), parsed
   like `engine-comparison/bench.py` does. **Caveat (v1):** server t/s
   includes HTTP/scheduling overhead, so "measured vs ceiling" conflates
@@ -235,6 +241,11 @@ ceiling pruning off (opt-in, v1), nkvo off (KV on GPU).
    fail loudly (stage 1).
 4. **mmap/mlock effects** — placement interacts with loading strategy; v0
    fixes one loading strategy (default), notes it in the run record.
+   Post-live-bench update: loading strategy is exposed via `--extra-flags`
+   and recorded (`bench.extra_flags`); on the target machine the user
+   reports `--no-mmap` ≈ neutral for decode (load/prefill differences
+   only), so it is a passthrough knob rather than a benched dimension —
+   revisit if measurements say otherwise.
 5. **Objective ambiguity** — v0 default (decode-dominant) is a guess; v3
    replaces it with llmp-derived weights from real usage.
 6. **Multi-GPU / unified memory** — out of scope for v0; the byte math

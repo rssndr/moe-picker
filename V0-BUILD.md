@@ -16,6 +16,13 @@ Revision history:
   under -ncmoe/-cmoe (the override regex covers routed `*_exps` only —
   verified `common/common.h:1330`); Task B includes them in the resident
   base instead of raising; latent experts still fail loudly.
+- r5 (protocol flags, post live-bench review): cli gains `--n-predict`
+  (generation length per measured run) and `--extra-flags` (raw passthrough:
+  `-fa`, `-b`, `--load-mode`, …); run header now records `margin_mb`,
+  `limit`, `rounds`, `order`, and `bench{n_predict, extra_flags}` so
+  absolute numbers stay comparable across runs. Generation length is a
+  first-order protocol parameter: short generations understate sustained
+  t/s (per-run fixed overheads don't amortize).
 
 ## v0 scope (from ARCHITECTURE.md phasing)
 

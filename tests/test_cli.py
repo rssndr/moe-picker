@@ -97,6 +97,43 @@ class TestCliFitOnly(unittest.TestCase):
             header = json.loads(f.readline())
         self.assertEqual(header["nkvo"], True)
 
+    def test_bench_path_flags_and_header(self):
+        """Benchmark path: --n-predict/--extra-flags reach Server/run_candidate,
+        and margin/bench config is recorded in the run header."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "100000",
+                "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
+                "--out-dir", tmp.name, "--limit", "1", "--rounds", "1",
+                "--runs", "1", "--cooldown", "0", "--n-predict", "256",
+                "--extra-flags", "-fa on -b 4096", "--margin-mb", "256"]
+        record = {"kind": "measure", "candidate_id": 1, "order": None,
+                  "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
+                  "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
+                  "clock_avg_mhz": 1000.0, "throttle": False, "error": None}
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "Server") as MockServer, \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "run_candidate",
+                               return_value=[dict(record)]) as mock_run:
+            rc = cli.main(argv)
+        self.assertEqual(rc, 0)
+        cand = mock_run.call_args[0][1]
+        self.assertEqual(cand["n_predict"], 256)
+        _, kwargs = MockServer.call_args
+        self.assertIn("-fa", kwargs["base_flags"])
+        self.assertIn("4096", kwargs["base_flags"])
+        with open(os.path.join(tmp.name, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["margin_mb"], 256)
+        self.assertEqual(header["bench"]["n_predict"], 256)
+        self.assertEqual(header["bench"]["extra_flags"], ["-fa", "on", "-b", "4096"])
+        self.assertEqual(header["rounds"], 1)
+        self.assertEqual(header["limit"], 1)
+
     def test_ingest_failure_returns_2(self):
         from moe_pick.gguf import ModelError
         tmp = tempfile.TemporaryDirectory()

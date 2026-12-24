@@ -8,6 +8,7 @@ call per visit; cli fills "order") → write_report.
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -15,7 +16,8 @@ import time
 
 from .gguf import load_model, ModelError
 from .placement import enumerate_candidates, PlacementError
-from .bench import Server, ClockSampler, make_order, run_candidate, BenchError
+from .bench import (Server, ClockSampler, make_order, run_candidate, BenchError,
+                    BENCH_N_PREDICT)
 from .report import write_report, ReportError
 
 OBJECTIVES = ("decode", "balanced", "prefill", "load")
@@ -92,6 +94,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="benchmark at most N feasible candidates (smoke tests)")
     p.add_argument("--prefill-file", default=None,
                    help="text file for the long-prompt prefill probe (enables phase=prefill records)")
+    p.add_argument("--n-predict", type=int, default=None,
+                   help=f"generated tokens per measured run (default: {BENCH_N_PREDICT})")
+    p.add_argument("--extra-flags", default="",
+                   help="extra raw llama-server flags, shell-split passthrough "
+                        "(e.g. \"-fa on -b 4096 --load-mode none\")")
     p.add_argument("--hwprobe-bin", default=None, help="hwprobe binary for the machine snapshot")
     p.add_argument("--out-dir", default=None, help="output dir (default run-<timestamp>)")
     p.add_argument("--json", default=None, help="results.jsonl path (default <out-dir>/results.jsonl)")
@@ -124,6 +131,8 @@ def main(argv=None) -> int:
         print(f"moe-pick: placement failed: {e}", file=sys.stderr)
         return 2
 
+    n_predict = args.n_predict if args.n_predict is not None else BENCH_N_PREDICT
+    extra_flags = shlex.split(args.extra_flags)
     engine_bin = _resolve_engine_bin(args.engine_bin)
     run_header = {
         "kind": "run", "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -135,6 +144,9 @@ def main(argv=None) -> int:
         "vram_cap_mb": args.vram_cap, "nkvo": args.nkvo, "port": args.port,
         "runs": args.runs, "cooldown_s": args.cooldown,
         "ub_grid": ub_grid, "kv_grid": kv_grid,
+        "margin_mb": args.margin_mb, "limit": args.limit,
+        "rounds": args.rounds, "order": args.order,
+        "bench": {"n_predict": n_predict, "extra_flags": extra_flags},
     }
     with open(results_path, "w", encoding="utf-8") as f:
         f.write(json.dumps(run_header) + "\n")
@@ -154,13 +166,15 @@ def main(argv=None) -> int:
         if args.prefill_file:
             with open(args.prefill_file, encoding="utf-8") as f:
                 prefill_prompt = f.read()
-        base_flags = ["-c", str(args.ctx), "-np", "1"] + (["-nkvo"] if args.nkvo else [])
+        base_flags = (["-c", str(args.ctx), "-np", "1"]
+                      + (["-nkvo"] if args.nkvo else []) + extra_flags)
         by_id = {c["id"]: c for c in candidates}
         plan = make_order([c["id"] for c in feasible], strategy=args.order,
                           rounds=args.rounds)
         with open(results_path, "a", encoding="utf-8") as f:
             for order, cid in enumerate(plan):
                 cand = dict(by_id[cid])
+                cand["n_predict"] = n_predict
                 cand["log_path"] = os.path.join(
                     logs_dir, f"candidate-{cid}-visit-{order}.log")
                 server = Server(engine_bin, model["path"], port=args.port,
