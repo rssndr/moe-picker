@@ -425,8 +425,9 @@ def _measure_record(candidate_id: int, phase: str, run: int) -> dict:
 
 def run_candidate(server: Server, candidate: dict, *, runs: int,
                   cooldown_s: float, clock_sampler: ClockSampler | None = None,
-                  prefill_prompt: str | None = None) -> list[dict]:
-    """One benchmark "battery" for one candidate: load + warmup + optional
+                  prefill_prompt: str | None = None,
+                  warmup_runs: int = 1) -> list[dict]:
+    """One benchmark "battery" for one candidate: load + warmup(s) + optional
     prefill probe + N measured runs; returns Interface 3 measure records.
 
     INTEGRATION CONTRACT: the cli calls run_candidate ONCE per visit of the
@@ -436,13 +437,21 @@ def run_candidate(server: Server, candidate: dict, *, runs: int,
     plan position, so "order" is None in every record it returns).
 
     Record sequence emitted: one phase="load" record (run=0, carries load_s =
-    seconds from server spawn to /health answering 200), one phase="warmup"
-    record (run=0, metrics recorded but excluded from aggregation by phase),
-    optionally one phase="prefill" record (run=0, see below), then one
-    phase="run" record per measured run (run = 1..runs). cooldown_s is slept
-    between consecutive completion requests (after the warmup, around the
-    probe if present, and between measured runs; no sleep after the final
-    run).
+    seconds from server spawn to /health answering 200), `warmup_runs`
+    phase="warmup" records (run = 0..warmup_runs-1, metrics recorded but
+    excluded from aggregation by phase), optionally one phase="prefill"
+    record (run=0, see below), then one phase="run" record per measured run
+    (run = 1..runs). cooldown_s is slept between consecutive completion
+    requests (after the warmups, around the probe if present, and between
+    measured runs; no sleep after the final run).
+
+    warmup_runs (default 1): number of full-length warmup requests before
+    measuring. A controlled A/B (results/warmup-ab/) showed warmup length
+    and count make no measurable difference to run-1 coldness on this
+    machine (spreads <=1.3 t/s in all regimes; the picker's single
+    full-length warmup already produces tight runs) — the knob exists for
+    machines/sessions where cold first runs do appear, not because the
+    default needed changing.
 
     Prefill probe (V0-BUILD r3): when prefill_prompt is set, after the warmup
     issue ONE long-prompt /completion request with n_predict=1 (the spec's
@@ -498,8 +507,8 @@ def run_candidate(server: Server, candidate: dict, *, runs: int,
     records.append(load_rec)
 
     try:
-        # Request plan: warmup, optional prefill probe, then the measured runs.
-        plan = [("warmup", 0, prompt, n_predict)]
+        # Request plan: warmup(s), optional prefill probe, then the measured runs.
+        plan = [("warmup", i, prompt, n_predict) for i in range(warmup_runs)]
         if prefill_prompt is not None:
             plan.append(("prefill", 0, prefill_prompt, 1))
         plan += [("run", i, prompt, n_predict) for i in range(1, runs + 1)]

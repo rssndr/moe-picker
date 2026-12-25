@@ -353,5 +353,34 @@ class TestCliFitOnly(unittest.TestCase):
         rc, _ = self._run(["--spec-grid", "mtp3cpu", "--fit-only"])
         self.assertEqual(rc, 2)
 
+
+    def test_warmup_runs_flag_passed_and_recorded(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "100000",
+                "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
+                "--out-dir", tmp.name, "--limit", "1", "--rounds", "1",
+                "--runs", "1", "--cooldown", "0", "--no-warm",
+                "--warmup-runs", "3"]
+        record = {"kind": "measure", "candidate_id": 1, "order": None,
+                  "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
+                  "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
+                  "clock_avg_mhz": 1000.0, "throttle": False, "error": None}
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "Server"), \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "run_candidate",
+                               return_value=[dict(record)]) as mock_run:
+            rc = cli.main(argv)
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_run.call_args[1]["warmup_runs"], 3)
+        with open(os.path.join(tmp.name, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["bench"]["warmup_runs"], 3)
+
 if __name__ == "__main__":
     unittest.main()

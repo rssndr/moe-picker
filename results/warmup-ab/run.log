@@ -1,0 +1,6 @@
+{"ts": "12:53:55", "regime": "W8", "event": "loaded", "load_s": 13.4}
+{"ts": "12:54:32", "regime": "W8", "runs": [39.17, 38.32, 38.43], "spread": 0.85, "run1_vs_run3": -1.9}
+{"ts": "12:54:50", "regime": "W256", "event": "loaded", "load_s": 13.5}
+{"ts": "12:55:34", "regime": "W256", "runs": [37.37, 38.34, 37.31], "spread": 1.03, "run1_vs_run3": -0.2}
+{"ts": "12:55:52", "regime": "W2x256", "event": "loaded", "load_s": 13.5}
+{"ts": "12:56:48", "regime": "W2x256", "runs": [37.97, 37.82, 36.65], "spread": 1.32, "run1_vs_run3": -3.6}

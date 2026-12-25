@@ -704,5 +704,65 @@ class TestClockSampler(unittest.TestCase):
         self.assertIs(stats["throttle"], True)
 
 
+
+class TestWarmupRuns(unittest.TestCase):
+    """--warmup-runs knob (default 1 preserves existing behavior)."""
+
+    def setUp(self):
+        self.counter = itertools.count(0.0, 1.0)
+        patcher = mock.patch.object(bench.time, "monotonic",
+                                    side_effect=lambda: next(self.counter))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        sleep_patcher = mock.patch.object(bench.time, "sleep")
+        self.sleep_mock = sleep_patcher.start()
+        self.addCleanup(sleep_patcher.stop)
+
+    def test_default_is_single_warmup(self):
+        server = mock_server()
+        records = run_candidate(server, {"id": 1, "flags": []},
+                                runs=2, cooldown_s=5)
+        self.assertEqual([r["phase"] for r in records],
+                         ["load", "warmup", "run", "run"])
+        self.assertEqual(records[1]["run"], 0)
+        self.assertEqual(server.complete.call_count, 3)
+
+    def test_zero_warmups(self):
+        server = mock_server()
+        records = run_candidate(server, {"id": 1, "flags": []},
+                                runs=3, cooldown_s=5, warmup_runs=0)
+        self.assertEqual([r["phase"] for r in records],
+                         ["load", "run", "run", "run"])
+        self.assertEqual(server.complete.call_count, 3)
+        self.assertEqual(self.sleep_mock.call_count, 2)  # run1->run2->run3
+
+    def test_two_warmups_sequence_and_cooldowns(self):
+        server = mock_server()
+        records = run_candidate(server, {"id": 1, "flags": []},
+                                runs=3, cooldown_s=7.5, warmup_runs=2)
+        self.assertEqual([r["phase"] for r in records],
+                         ["load", "warmup", "warmup", "run", "run", "run"])
+        self.assertEqual([r["run"] for r in records[1:3]], [0, 1])
+        self.assertEqual(server.complete.call_count, 5)  # 2 warmups + 3 runs
+        # sleeps between every consecutive pair: w1->w2->r1->r2->r3 = 4
+        self.assertEqual(self.sleep_mock.call_count, 4)
+        for call in self.sleep_mock.call_args_list:
+            self.assertEqual(call.args, (7.5,))
+
+    def test_warmups_with_prefill_probe(self):
+        server = mock_server()
+        server.complete.side_effect = [
+            COMPLETION_RESPONSE,  # warmup 1
+            COMPLETION_RESPONSE,  # warmup 2
+            PREFILL_RESPONSE,     # probe
+            COMPLETION_RESPONSE,  # run 1
+        ]
+        records = run_candidate(server, {"id": 1, "flags": []}, runs=1,
+                                cooldown_s=5, warmup_runs=2,
+                                prefill_prompt="long " * 100)
+        self.assertEqual([r["phase"] for r in records],
+                         ["load", "warmup", "warmup", "prefill", "run"])
+        self.assertEqual(server.complete.call_count, 4)
+
 if __name__ == "__main__":
     unittest.main()

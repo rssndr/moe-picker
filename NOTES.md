@@ -145,6 +145,17 @@ guess.
   conservative (the config runs at 32.8 t/s). KV location made no
   measurable decode difference at short sequences (KV read per token is
   small); it matters for the ceiling model at long sequences.
-- **Warmup within a battery:** first measured run after a load ran ~20%
-  slow (26.0 → 31.2 → 33.2 t/s over runs 1–3); a single warmup request
-  does not fully reach steady state. Medians over ≥3 runs mitigate this.
+- **Warmup A/B — cold run-1 NOT reproducible** (`results/warmup-ab/`):
+  the v2 scout saw run 1 ~20% slow (26.0 → 31.2 → 33.2 t/s), which
+  motivated a warmup fix. A controlled A/B on one Sage config (k=32,
+  back-to-back loads) with warmup regimes 1×8 tokens / 1×256 / 2×256
+  showed **no cold run-1 in any regime** (spreads ≤1.3 t/s; run 1 was
+  if anything slightly *faster*). The picker's single full-length
+  warmup already produces tight runs (demo: 36.7/36.8/36.7). The
+  scout's cold run-1 remains unexplained (possibly ambient load ramping
+  during that session). Conclusion: no default change; a `--warmup-runs`
+  knob (default 1) was added for sessions where cold runs do appear.
+  Live smoke of the knob (Sage, --warmup-runs 2) did capture the cold
+  start directly: first request after load 22.2 t/s vs 36.4 t/s steady
+  (~40% cold) — absorbed by the default full-length warmup, which is
+  why measured runs stay tight.

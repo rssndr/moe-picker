@@ -90,6 +90,13 @@ Revision history:
   decode t/s × active RAM bytes = effective BW; recorded in
   `bench.calibration`, overrides `--bw-ram`. Live-validated: 20.1 GB/s,
   consistent with the 17.7–19.0 GB/s curve-implied range.
+- r10 (warmup knob): `run_candidate` gains `warmup_runs` (default 1 —
+  behavior unchanged); cli gains `--warmup-runs`, recorded in
+  `bench.warmup_runs`. Motivated by a scout observation of a ~20% cold
+  run-1, but a controlled A/B (results/warmup-ab/) disproved the
+  hypothesis: warmup count/length made no measurable difference
+  (spreads <=1.3 t/s in all regimes). Knob added for tunability, not
+  because the default needed fixing.
 - r9 (v2 part 1, spec grid): `enumerate_candidates` gains `spec_grid`
   (default ["off"]); `SPEC_VARIANTS` = off / mtp1cpu / mtp3cpu / mtp3gpu
   (flags verified against the distro binary's --help). Spec variants

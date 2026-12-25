@@ -166,6 +166,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "off mtp1cpu mtp3cpu mtp3gpu — requires an MTP model "
                         "(next_predict_count > 0); default: off")
     p.add_argument("--runs", type=int, default=3, help="measured runs per battery visit")
+    p.add_argument("--warmup-runs", type=int, default=1, metavar="N",
+                   help="full-length warmup requests per battery visit before "
+                        "measuring (default: 1; a controlled A/B showed warmup "
+                        "count does not affect run-1 coldness on this machine — "
+                        "raise it only if you see cold first runs)")
     p.add_argument("--cooldown", type=float, default=20, help="seconds between requests")
     p.add_argument("--nkvo", action="store_true", help="keep KV cache on CPU (-nkvo)")
     p.add_argument("--port", type=int, default=8181)
@@ -307,6 +312,7 @@ def main(argv=None) -> int:
         "margin_mb": args.margin_mb, "limit": args.limit,
         "rounds": args.rounds, "order": args.order,
         "bench": {"n_predict": n_predict, "extra_flags": extra_flags,
+                  "warmup_runs": args.warmup_runs,
                   "page_cache_warm_s": (round(warm_s, 1) if warm_s is not None else None),
                   "bw_ram_gbs": bw_ram, "bw_ram_source": bw_ram_source,
                   "bw_vram_gbs": bw_vram, "bw_vram_source": bw_vram_source,
@@ -372,7 +378,8 @@ def main(argv=None) -> int:
                 try:
                     records = run_candidate(
                         server, cand, runs=args.runs, cooldown_s=args.cooldown,
-                        clock_sampler=ClockSampler(), prefill_prompt=prefill_prompt)
+                        clock_sampler=ClockSampler(), prefill_prompt=prefill_prompt,
+                        warmup_runs=args.warmup_runs)
                 except BenchError as e:
                     records = [_error_record(cid, order, str(e))]
                 for rec in records:
