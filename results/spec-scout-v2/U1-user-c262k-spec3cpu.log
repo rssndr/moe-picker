@@ -1,0 +1,11 @@
+0.00.138.878 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.252.535 W srv  llama_server: -----------------
+0.00.252.538 W srv  llama_server: CORS is set to allow all origins ('*') and no API key is set
+0.00.252.538 W srv  llama_server: this can be a security risk (cross-origin attacks)
+0.00.252.539 W srv  llama_server: more info: https://github.com/ggml-org/llama.cpp/pull/25655
+0.00.252.539 W srv  llama_server: -----------------
+0.00.253.835 I srv    load_model: loading model '/home/rssndr/models/Sage-A1.5-Q4_K_M.gguf'
+0.01.209.587 W common_fit_params: failed to fit params to free device memory: n_gpu_layers already set by user to 999, abort
+0.14.736.216 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 1846.00 MiB on device 0: cudaMalloc failed: out of memory
+0.14.736.220 E ggml_gallocr_reserve_n_impl: failed to allocate CUDA0 buffer of size 1935671424
+0.14.736.222 E graph_reserve: failed to allocate compute buffers

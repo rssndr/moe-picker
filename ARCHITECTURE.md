@@ -281,7 +281,12 @@ ceiling pruning off (opt-in, v1), nkvo off (KV on GPU).
   against llama-bench tg (server telemetry within ~6%, see NOTES.md
   validation log). **v1 complete.**
 - **v2** — spec-decode interaction (draft placement: -cmoed/-ncmoed, MTP
-  `next_predict_count` aware).
+  `next_predict_count` aware). **Scout done (see NOTES.md validation
+  log):** on the release binary MTP spec decode gives +33% decode t/s
+  (33 → 44.1, n-max 3, draft on CPU, 83–87% acceptance) — the earlier
+  "no speedup" conclusion was a Debug-build artifact. Picker support
+  (spec variants in the candidate grid, draft-aware placement/ceiling)
+  not yet built.
 - **v3** — llmp-driven objective: real context distribution → ctx target;
   prefill/decode balance → objective weights; results.jsonl becomes the
   collection-wide record format (see NOTES.md, Interface section).

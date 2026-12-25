@@ -1,0 +1,22 @@
+{"ts": "11:38:40", "exp": "U0-user-c262k-baseline", "event": "loaded", "load_s": 14.5}
+{"ts": "11:38:49", "exp": "U0-user-c262k-baseline", "run": 1, "decode_tps": 32.81, "predicted_n": 256, "draft_n": null, "draft_accepted": null, "accept_rate": null, "prompt_n": 29, "wall_s": 8.2}
+{"ts": "11:39:02", "exp": "U0-user-c262k-baseline", "run": 2, "decode_tps": 32.99, "predicted_n": 256, "draft_n": null, "draft_accepted": null, "accept_rate": null, "prompt_n": 29, "wall_s": 8.2}
+{"ts": "11:39:15", "exp": "U0-user-c262k-baseline", "run": 3, "decode_tps": 32.76, "predicted_n": 256, "draft_n": null, "draft_accepted": null, "accept_rate": null, "prompt_n": 29, "wall_s": 8.2}
+{"ts": "11:40:51", "exp": "U1-user-c262k-spec3cpu", "event": "FAILED", "error": "llama-server exited early (code -11); see /tmp/moe-spec2/U1-user-c262k-spec3cpu.log"}
+{"ts": "11:42:23", "exp": "U2-user-c262k-spec3gpu", "event": "FAILED", "error": "llama-server exited early (code -11); see /tmp/moe-spec2/U2-user-c262k-spec3gpu.log"}
+{"ts": "11:42:42", "exp": "C0-c32k-baseline", "event": "loaded", "load_s": 16.6}
+{"ts": "11:42:53", "exp": "C0-c32k-baseline", "run": 1, "decode_tps": 26.03, "predicted_n": 256, "draft_n": null, "draft_accepted": null, "accept_rate": null, "prompt_n": 29, "wall_s": 10.2}
+{"ts": "11:43:07", "exp": "C0-c32k-baseline", "run": 2, "decode_tps": 31.22, "predicted_n": 256, "draft_n": null, "draft_accepted": null, "accept_rate": null, "prompt_n": 29, "wall_s": 8.6}
+{"ts": "11:43:20", "exp": "C0-c32k-baseline", "run": 3, "decode_tps": 33.18, "predicted_n": 256, "draft_n": null, "draft_accepted": null, "accept_rate": null, "prompt_n": 29, "wall_s": 8.1}
+{"ts": "11:43:44", "exp": "C1-c32k-spec3cpu", "event": "loaded", "load_s": 18.9}
+{"ts": "11:43:52", "exp": "C1-c32k-spec3cpu", "run": 1, "decode_tps": 42.39, "predicted_n": 256, "draft_n": 218, "draft_accepted": 182, "accept_rate": 0.835, "prompt_n": 29, "wall_s": 6.4}
+{"ts": "11:44:03", "exp": "C1-c32k-spec3cpu", "run": 2, "decode_tps": 43.86, "predicted_n": 256, "draft_n": 212, "draft_accepted": 184, "accept_rate": 0.868, "prompt_n": 29, "wall_s": 6.3}
+{"ts": "11:44:14", "exp": "C1-c32k-spec3cpu", "run": 3, "decode_tps": 44.13, "predicted_n": 256, "draft_n": 212, "draft_accepted": 184, "accept_rate": 0.868, "prompt_n": 29, "wall_s": 6.2}
+{"ts": "11:44:36", "exp": "C2-c32k-spec1cpu", "event": "loaded", "load_s": 15.8}
+{"ts": "11:44:43", "exp": "C2-c32k-spec1cpu", "run": 1, "decode_tps": 38.64, "predicted_n": 256, "draft_n": 131, "draft_accepted": 123, "accept_rate": 0.939, "prompt_n": 29, "wall_s": 7.0}
+{"ts": "11:44:55", "exp": "C2-c32k-spec1cpu", "run": 2, "decode_tps": 39.15, "predicted_n": 256, "draft_n": 130, "draft_accepted": 124, "accept_rate": 0.954, "prompt_n": 29, "wall_s": 7.0}
+{"ts": "11:45:07", "exp": "C2-c32k-spec1cpu", "run": 3, "decode_tps": 38.72, "predicted_n": 256, "draft_n": 130, "draft_accepted": 124, "accept_rate": 0.954, "prompt_n": 29, "wall_s": 7.0}
+{"ts": "11:45:27", "exp": "C3-c32k-spec3gpu", "event": "loaded", "load_s": 15.6}
+{"ts": "11:45:35", "exp": "C3-c32k-spec3gpu", "run": 1, "decode_tps": 41.2, "predicted_n": 256, "draft_n": 218, "draft_accepted": 182, "accept_rate": 0.835, "prompt_n": 29, "wall_s": 6.7}
+{"ts": "11:45:46", "exp": "C3-c32k-spec3gpu", "run": 2, "decode_tps": 44.01, "predicted_n": 256, "draft_n": 212, "draft_accepted": 184, "accept_rate": 0.868, "prompt_n": 29, "wall_s": 6.3}
+{"ts": "11:45:58", "exp": "C3-c32k-spec3gpu", "run": 3, "decode_tps": 43.5, "predicted_n": 256, "draft_n": 212, "draft_accepted": 184, "accept_rate": 0.868, "prompt_n": 29, "wall_s": 6.3}

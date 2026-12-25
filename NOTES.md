@@ -126,3 +126,25 @@ guess.
 - **Ambient load moves absolute numbers ~20% between sessions**; the run
   header records `machine.loadavg` for exactly this reason. Compare
   candidates within a run, not across runs.
+- **v2 scout — MTP spec decoding on the RELEASE binary** (`results/spec-scout-v2/`):
+  all earlier spec tests ran on the Debug projects build and concluded
+  "no speedup" — that conclusion was an artifact of the broken build.
+  On `/usr/sbin/llama-server` (distro, 10015) with Sage-A1.5 (MTP,
+  next_predict_count=1), `-c 32768`, user's sage() flags otherwise:
+  baseline 33.2 t/s (steady state) → **spec draft-mtp n-max 3 draft-on-CPU:
+  44.1 t/s (+33%)**, acceptance 83–87%; n-max 1: 38.7 t/s, acceptance
+  94–95% (higher acceptance but fewer tokens per verify → slower overall).
+  Draft on GPU ≈ draft on CPU (43.5 vs 44.1). Spec at `-c 262144` OOMs
+  (1846 MiB compute buffer) on the 8 GB card — large-ctx + spec needs
+  smaller ctx or draft-KV offload flags.
+- **Auto KV offload discovered:** the distro build runs `-c 262144` q8_0
+  (KV = 10.89 GiB > 8 GB VRAM) with VRAM usage exactly equal to the
+  model-resident bytes (3.02 GiB at k=38) — KV lands in system RAM
+  automatically. The picker's feasibility model currently treats
+  KV-overflow as infeasible; for this engine version that is overly
+  conservative (the config runs at 32.8 t/s). KV location made no
+  measurable decode difference at short sequences (KV read per token is
+  small); it matters for the ceiling model at long sequences.
+- **Warmup within a battery:** first measured run after a load ran ~20%
+  slow (26.0 → 31.2 → 33.2 t/s over runs 1–3); a single warmup request
+  does not fully reach steady state. Medians over ≥3 runs mitigate this.
