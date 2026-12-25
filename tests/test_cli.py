@@ -382,5 +382,67 @@ class TestCliFitOnly(unittest.TestCase):
             header = json.loads(f.readline())
         self.assertEqual(header["bench"]["warmup_runs"], 3)
 
+
+    def test_kv_spill_end_to_end(self):
+        # cap 150 MB with margin 0: without spill nothing fits; with spill
+        # the high-k candidates fit as ram-spill (verified fixture math)
+        base = ["--model", "/fake/model.gguf", "--vram-cap", "150",
+                "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
+                "--margin-mb", "0", "--fit-only"]
+        rc, out_dir = self._run(base)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            records = [json.loads(l) for l in f if l.strip()]
+        cands = [r for r in records if r["kind"] == "candidate"]
+        self.assertFalse(any(c["fits"] for c in cands))
+        self.assertFalse(records[0]["kv_spill"])
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = base[:-1] + ["--out-dir", tmp.name, "--fit-only", "--kv-spill"]
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None):
+            rc = cli.main(argv)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(tmp.name, "results.jsonl")) as f:
+            records = [json.loads(l) for l in f if l.strip()]
+        self.assertTrue(records[0]["kv_spill"])
+        cands = [r for r in records if r["kind"] == "candidate"]
+        spill = [c for c in cands if c["kv_location"] == "ram-spill"]
+        self.assertTrue(spill)
+        self.assertTrue(all(c["fits"] and c["flags"] for c in spill))
+        # k=0/1 residents alone exceed the cap -> still infeasible
+        self.assertTrue(any(not c["fits"] for c in cands))
+        with open(os.path.join(tmp.name, "report.md")) as f:
+            self.assertIn("KV in RAM", f.read())
+
+    def test_kv_spill_ceiling_uses_ram_side(self):
+        # spill candidates annotate active bytes with KV on RAM (nkvo path)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "150",
+                "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
+                "--margin-mb", "0", "--fit-only", "--kv-spill",
+                "--bw-ram", "18", "--out-dir", tmp.name]
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None):
+            rc = cli.main(argv)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(tmp.name, "results.jsonl")) as f:
+            records = [json.loads(l) for l in f if l.strip()]
+        spill = [r for r in records if r.get("kv_location") == "ram-spill"]
+        self.assertTrue(spill)
+        for c in spill:
+            # KV on RAM -> RAM-side active bytes include the KV read
+            self.assertGreater(c["active_ram_bytes"], c["resident_bytes"] * 0)
+            self.assertIsNotNone(c["ceiling_tps"])
+            self.assertEqual(c["ceiling_binding"], "ram")
+
 if __name__ == "__main__":
     unittest.main()

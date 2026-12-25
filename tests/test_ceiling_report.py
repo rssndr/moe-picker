@@ -124,5 +124,40 @@ class TestCeilingReport(unittest.TestCase):
         _, text = self._report([c1], m1)
         self.assertNotIn("Candidates pruned by ceiling", text)
 
+
+    def _spec_cand(self, cid, ncmoe, decode_runs, accept=None):
+        c, m = _cand(cid, decode_runs=decode_runs)
+        c["ncmoe"] = ncmoe
+        c["spec"] = "mtp3cpu" if accept is not None else "off"
+        c["flags"] = ["-ngl", "99", "-ncmoe", str(ncmoe)] + (
+            ["--spec-type", "draft-mtp"] if accept is not None else [])
+        if accept is not None:
+            for rec in m:
+                if rec.get("phase") == "run":
+                    rec["draft_n"] = 200
+                    rec["draft_n_accepted"] = int(200 * accept)
+                    rec["accept_rate"] = accept
+        return c, m
+
+    def test_accept_rate_label_and_speedup_footnote(self):
+        c_off, m_off = self._spec_cand(1, 32, (36.0, 36.0), accept=None)
+        c_spec, m_spec = self._spec_cand(2, 32, (48.0, 48.0), accept=0.85)
+        front, text = self._report([c_off, c_spec], m_off + m_spec)
+        self.assertIn("draft acc 85% (measured)", text)
+        self.assertIn("Measured spec speedups", text)
+        self.assertIn("candidate 2 (mtp3cpu) vs 1 (off, same k/ub/kv): +33%",
+                      text)
+
+    def test_no_speedup_footnote_without_off_pair(self):
+        c_spec, m_spec = self._spec_cand(2, 32, (48.0,), accept=0.85)
+        _, text = self._report([c_spec], m_spec)
+        self.assertNotIn("Measured spec speedups", text)
+        self.assertIn("draft acc 85%", text)
+
+    def test_no_accept_label_for_off_candidates(self):
+        c_off, m_off = self._spec_cand(1, 32, (36.0,), accept=None)
+        _, text = self._report([c_off], m_off)
+        self.assertNotIn("draft acc", text)
+
 if __name__ == "__main__":
     unittest.main()

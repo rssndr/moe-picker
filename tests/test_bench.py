@@ -764,5 +764,45 @@ class TestWarmupRuns(unittest.TestCase):
                          ["load", "warmup", "warmup", "prefill", "run"])
         self.assertEqual(server.complete.call_count, 4)
 
+
+class TestDraftTelemetry(unittest.TestCase):
+    """v2.2: realized spec acceptance recorded on measure records."""
+
+    def setUp(self):
+        self.counter = itertools.count(0.0, 1.0)
+        patcher = mock.patch.object(bench.time, "monotonic",
+                                    side_effect=lambda: next(self.counter))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        sleep_patcher = mock.patch.object(bench.time, "sleep")
+        self.sleep_mock = sleep_patcher.start()
+        self.addCleanup(sleep_patcher.stop)
+
+    def _spec_response(self):
+        resp = json.loads(json.dumps(COMPLETION_RESPONSE))
+        resp["timings"]["draft_n"] = 212
+        resp["timings"]["draft_n_accepted"] = 184
+        return resp
+
+    def test_draft_fields_recorded_when_present(self):
+        server = mock_server(response=self._spec_response())
+        records = run_candidate(server, {"id": 1, "flags": []},
+                                runs=2, cooldown_s=5)
+        runs = [r for r in records if r["phase"] == "run"]
+        self.assertEqual(len(runs), 2)
+        for r in runs:
+            self.assertEqual(r["draft_n"], 212)
+            self.assertEqual(r["draft_n_accepted"], 184)
+            self.assertAlmostEqual(r["accept_rate"], 184 / 212)
+
+    def test_draft_fields_null_without_spec(self):
+        server = mock_server()  # plain response, no draft timings
+        records = run_candidate(server, {"id": 1, "flags": []},
+                                runs=1, cooldown_s=5)
+        run = [r for r in records if r["phase"] == "run"][0]
+        self.assertIsNone(run["draft_n"])
+        self.assertIsNone(run["draft_n_accepted"])
+        self.assertIsNone(run["accept_rate"])
+
 if __name__ == "__main__":
     unittest.main()

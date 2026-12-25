@@ -420,7 +420,8 @@ def _measure_record(candidate_id: int, phase: str, run: int) -> dict:
     return {"kind": "measure", "candidate_id": candidate_id, "order": None,
             "phase": phase, "run": run, "ttft_ms": None, "decode_tps": None,
             "prefill_tps": None, "load_s": None, "vram_peak_mb": None,
-            "clock_avg_mhz": None, "throttle": None, "error": None}
+            "clock_avg_mhz": None, "throttle": None, "error": None,
+            "draft_n": None, "draft_n_accepted": None, "accept_rate": None}
 
 
 def run_candidate(server: Server, candidate: dict, *, runs: int,
@@ -531,6 +532,15 @@ def run_candidate(server: Server, candidate: dict, *, runs: int,
                 pred_ms = timings.get("predicted_ms")
                 if isinstance(pred_ms, (int, float)) and pred_ms > 0:
                     rec["ttft_ms"] = max(0.0, wall_s * 1000.0 - pred_ms)
+                # Spec-decode telemetry (v2.2): realized draft acceptance,
+                # recorded when the server reports it (spec candidates only).
+                draft_n = timings.get("draft_n")
+                if draft_n:
+                    rec["draft_n"] = draft_n
+                    da = timings.get("draft_n_accepted")
+                    rec["draft_n_accepted"] = da
+                    if isinstance(da, (int, float)):
+                        rec["accept_rate"] = da / draft_n
             except Exception as e:  # failed request: record it, keep going
                 rec["error"] = str(e)
             if phase == "run" and clock_sampler is not None:

@@ -578,5 +578,54 @@ class TestSpecGrid(unittest.TestCase):
             if name != "off":
                 self.assertIn("--spec-type", flags)
 
+
+class TestKvSpill(unittest.TestCase):
+    """v2.2: opt-in KV-spill candidates (engine auto-KV-offload)."""
+
+    def _cands(self, **kw):
+        m = make_model(L=4, next_predict_count=1)
+        args = dict(vram_cap_mb=1, ctx=1024, ub_grid=[512], kv_grid=["f16"],
+                    margin_mb=0)
+        args.update(kw)
+        return enumerate_candidates(m, **args)
+
+    def test_default_no_spill_kv_overflow_infeasible(self):
+        # cap 1 MiB: resident (6000 B) fits, resident+KV (2 MiB) does not
+        cands = self._cands()
+        self.assertTrue(all(not c["fits"] for c in cands))
+        self.assertTrue(all(c["kv_location"] == "vram" for c in cands))
+
+    def test_spill_marks_kv_overflow_candidates_fitable(self):
+        cands = self._cands(kv_spill=True)
+        by_k = {c["ncmoe"]: c for c in cands}
+        # k=4: resident 6000 B <= 1 MiB cap -> spill candidate
+        c = by_k[4]
+        self.assertTrue(c["fits"])
+        self.assertEqual(c["kv_location"], "ram-spill")
+        self.assertTrue(c["flags"])  # runnable flags emitted
+        self.assertIn("RAM", c["notes"])
+        self.assertIn("auto-KV-offload", c["notes"])
+
+    def test_spill_does_not_rescue_overweight_resident(self):
+        # resident alone exceeds cap -> infeasible even with spill
+        m = make_model(L=4, embd_bytes=3 * _MiB)
+        cands = enumerate_candidates(m, vram_cap_mb=1, ctx=1024,
+                                     ub_grid=[512], kv_grid=["f16"],
+                                     margin_mb=0, kv_spill=True)
+        self.assertTrue(all(not c["fits"] for c in cands))
+
+    def test_nkvo_wins_over_spill(self):
+        cands = self._cands(kv_spill=True, nkvo=True)
+        self.assertTrue(all(c["kv_location"] == "cpu" for c in cands))
+
+    def test_spill_with_spec_draft_kv(self):
+        cands = self._cands(kv_spill=True, spec_grid=["mtp3cpu"])
+        spec = [c for c in cands if c["spec"] == "mtp3cpu" and c["fits"]]
+        self.assertTrue(spec)
+        for c in spec:
+            self.assertEqual(c["kv_location"], "ram-spill")
+            self.assertGreater(c["draft_kv_bytes"], 0)
+            self.assertIn("draft KV", c["notes"])
+
 if __name__ == "__main__":
     unittest.main()

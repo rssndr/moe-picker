@@ -270,7 +270,8 @@ def _placement_flags(k: int, L: int, ub: int, kv_type: str) -> list[str]:
 def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                          ub_grid: list[int], kv_grid: list[str],
                          nkvo: bool = False, margin_mb: int = 512,
-                         spec_grid: list[str] | None = None) -> list[dict]:
+                         spec_grid: list[str] | None = None,
+                         kv_spill: bool = False) -> list[dict]:
     """Enumerate the ncmoe × ub × KV (× spec) frontier per V0-BUILD.md Interface 2.
 
     Emits every candidate (feasible or not) with canonical flags.
@@ -304,6 +305,15 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
 
     Assumptions: single sequence (-np 1); compute buffer folded into
     margin_mb.
+
+    kv_spill (opt-in, v2.2): when a candidate fails ONLY because the KV
+    cache overflows VRAM (resident + margin still fit), it is emitted as
+    fits=true with kv_location="ram-spill" — engines with auto-KV-offload
+    load it with KV in system RAM (verified on distro 10015: VRAM flat
+    during a 2048-token generation at -c 262144). Off by default: engines
+    without auto-offload OOM at load. Note load-time VRAM need on such
+    engines is resident + compute buffers (which scale with ctx/batch/fa
+    and can reach ~4 GiB at -c 262144 -b 4096), NOT the KV size.
     """
     _validate_model(model)
     spec_grid = list(spec_grid) if spec_grid else ["off"]
@@ -355,10 +365,31 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                     vram_needed = (resident_bytes + kv_vram + draft_kv_vram
                                    + margin_bytes)
                     fits = vram_needed <= vram_cap_bytes
+                    kv_location = "cpu" if nkvo else "vram"
+                    notes = ""
+                    if not fits and kv_spill and not nkvo and \
+                            resident_bytes + margin_bytes <= vram_cap_bytes:
+                        # Weights + margin fit; only the KV cache overflows
+                        # VRAM. Engines with auto-KV-offload (verified on the
+                        # distro build 10015: VRAM stays flat during generation
+                        # at -c 262144, KV writes land in RAM) load this config
+                        # with the KV cache in system RAM. Opt-in because
+                        # engines without auto-offload OOM at load — bench
+                        # records such failures honestly as error records.
+                        fits = True
+                        kv_location = "ram-spill"
+                        notes = (
+                            f"KV {kv_vram/_MiB:.0f} MiB"
+                            + (f" + draft KV {draft_kv_vram/_MiB:.0f} MiB"
+                               if draft_kv_vram else "")
+                            + " exceeds VRAM headroom; loads with KV in RAM on "
+                              "engines with auto-KV-offload (verified on distro "
+                              "10015). Compute buffers scale with ctx/batch/fa "
+                              "and must fit within margin_mb."
+                        )
                     if fits:
                         flags = (_placement_flags(k, L, ub, kv_type)
                                  + SPEC_VARIANTS[variant])
-                        notes = ""
                     else:
                         flags = []
                         shortfall_mb = (vram_needed - vram_cap_bytes) / _MiB
@@ -385,7 +416,7 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                         "draft_kv_bytes": draft_kv,
                         "total_bytes": total_bytes,
                         "vram_cap_bytes": vram_cap_bytes,
-                        "kv_location": "cpu" if nkvo else "vram",
+                        "kv_location": kv_location,
                         "flags": flags,
                         "notes": notes,
                     })

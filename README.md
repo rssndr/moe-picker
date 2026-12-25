@@ -10,7 +10,7 @@ module interfaces: `V0-BUILD.md`.
 ./moe-pick --model MODEL.gguf --vram-cap 7750 --ctx 32764 \
   [--engine-bin ~/projects/llama.cpp/build/bin] \
   [--ub "1024 2048 4096"] [--kv "q8_0 q4_0"] \
-  [--runs 3] [--cooldown 20] [--rounds 2] [--nkvo] [--warmup-runs 1] \
+  [--runs 3] [--cooldown 20] [--rounds 2] [--nkvo] [--kv-spill] [--warmup-runs 1] \
   [--n-predict 256] [--extra-flags "-fa on -b 4096"] \
   [--objective decode|balanced|prefill|load] \
   [--prefill-file ~/projects/bench/engine-comparison/prefill.txt] \

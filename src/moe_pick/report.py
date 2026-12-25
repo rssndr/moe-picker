@@ -109,6 +109,10 @@ def _candidate_stats(cid, measures):
     stats["n_runs"] = len(runs)
     stats["n_pruned"] = len(pruned)
     stats["prune_note"] = pruned[0].get("note") if pruned else None
+    # Realized spec-draft acceptance (v2.2): median over run records that
+    # carry draft telemetry (spec candidates only; None otherwise).
+    stats["accept_rate"] = _median([m.get("accept_rate") for m in runs
+                                    if m.get("draft_n")])
     return stats
 
 
@@ -239,11 +243,15 @@ def _prefill_cell(s):
     return "—"
 
 
-def _flags_cell(candidate):
+def _flags_cell(candidate, stats=None):
     flags = [str(f) for f in (candidate.get("flags") or [])]
     cell = f"`{' '.join(flags)}`" if flags else "(no flags)"
     if candidate.get("kv") == "q4_0":
         cell += " ⚠ KV=q4_0 quality caveat"
+    if candidate.get("kv_location") == "ram-spill":
+        cell += " ⚠ KV in RAM (engine auto-KV-offload required)"
+    if stats and stats.get("accept_rate") is not None:
+        cell += f" ⚡ draft acc {100 * stats['accept_rate']:.0f}% (measured)"
     return cell
 
 
@@ -328,7 +336,7 @@ def write_report(results_path: str, out_md: str, objective: str) -> list[int]:
         L.append("|---|---|---|---|---|---|---|---|---|")
         for cid in front:
             cand, s = candidates[cid], stats[cid]
-            L.append(f"| {cid} | {_flags_cell(cand)} | {_fmt_num(s['decode_tps'])}"
+            L.append(f"| {cid} | {_flags_cell(cand, s)} | {_fmt_num(s['decode_tps'])}"
                      f" | {_ceiling_cell(cand, s)}"
                      f" | {_fmt_num(s['ttft_ms'])} | {_prefill_cell(s)}"
                      f" | {_fmt_num(s['vram_peak_mb'])} | {_fmt_num(s['load_s'])}"
@@ -347,7 +355,7 @@ def write_report(results_path: str, out_md: str, objective: str) -> list[int]:
         L.append("| id | flags | reason |")
         L.append("|---|---|---|")
         for cid in excluded:
-            L.append(f"| {cid} | {_flags_cell(candidates[cid])} | "
+            L.append(f"| {cid} | {_flags_cell(candidates[cid], stats[cid])} | "
                      f"{_exclusion_reason(cid, candidates, stats, vectors, eligible, metrics, objective)} |")
         L.append("")
     else:
@@ -361,6 +369,35 @@ def write_report(results_path: str, out_md: str, objective: str) -> list[int]:
         L.append(f"Candidates pruned by ceiling (remaining visits skipped; medians over "
                  f"fewer rounds): {', '.join(str(c) for c in pruned_ids)}"
                  + (f" — e.g. \"{note}\"." if note else "."))
+        L.append("")
+
+    # Realized spec speedups (v2.2): measured, not predicted — pair each
+    # spec candidate with the off candidate of the same k/ub/kv.
+    by_key = {}
+    for cid, c in candidates.items():
+        key = (c.get("ncmoe"), c.get("ub"), c.get("kv"))
+        by_key.setdefault(key, {})[c.get("spec") or "off"] = cid
+    speedups = []
+    for key, group in sorted(by_key.items(), key=lambda kv: str(kv[0])):
+        off_id = group.get("off")
+        if off_id is None:
+            continue
+        off_tps = stats[off_id]["decode_tps"]
+        if not off_tps:
+            continue
+        for variant, cid in sorted(group.items()):
+            if variant == "off":
+                continue
+            tps = stats[cid]["decode_tps"]
+            if tps:
+                pct = 100.0 * (tps - off_tps) / off_tps
+                speedups.append(
+                    f"candidate {cid} ({variant}) vs {off_id} (off, same "
+                    f"k/ub/kv): {pct:+.0f}% decode t/s (measured)")
+    if speedups:
+        L.append("Measured spec speedups (same k/ub/kv pairs; a predictive "
+                 "spec ceiling is deliberately not modeled — see NOTES.md):")
+        L += [f"- {line}" for line in speedups]
         L.append("")
 
     L += ["## Recommended command", ""]

@@ -90,6 +90,16 @@ Revision history:
   decode t/s × active RAM bytes = effective BW; recorded in
   `bench.calibration`, overrides `--bw-ram`. Live-validated: 20.1 GB/s,
   consistent with the 17.7–19.0 GB/s curve-implied range.
+- r11 (v2.2, KV spill): `enumerate_candidates` gains `kv_spill`
+  (default False); candidates failing only on KV VRAM overflow emit
+  fits=true with kv_location="ram-spill" + explanatory notes (engine
+  auto-KV-offload verified on distro 10015 — VRAM flat during generation
+  at -c 262144; load-time VRAM = resident + compute buffers, NOT KV).
+  cli gains `--kv-spill` (header field kv_spill); ceiling annotation for
+  spill candidates uses the RAM-side active-bytes path; report flags
+  cell gains a "⚠ KV in RAM" label. Live-validated: Tiel k=39 at
+  -c 262144 loads and measures 33.6 t/s with KV in RAM
+  (results/spill-demo/).
 - r10 (warmup knob): `run_candidate` gains `warmup_runs` (default 1 —
   behavior unchanged); cli gains `--warmup-runs`, recorded in
   `bench.warmup_runs`. Motivated by a scout observation of a ~20% cold

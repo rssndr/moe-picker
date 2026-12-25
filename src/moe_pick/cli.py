@@ -173,6 +173,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "raise it only if you see cold first runs)")
     p.add_argument("--cooldown", type=float, default=20, help="seconds between requests")
     p.add_argument("--nkvo", action="store_true", help="keep KV cache on CPU (-nkvo)")
+    p.add_argument("--kv-spill", action="store_true",
+                   help="allow candidates whose KV cache overflows VRAM: they "
+                        "load with KV in RAM on engines with auto-KV-offload "
+                        "(verified on distro 10015); off by default because "
+                        "engines without it OOM at load")
     p.add_argument("--port", type=int, default=8181)
     p.add_argument("--objective", default="decode", choices=OBJECTIVES)
     p.add_argument("--margin-mb", type=int, default=512, help="VRAM safety margin (incl. compute buf)")
@@ -241,7 +246,7 @@ def main(argv=None) -> int:
             model, vram_cap_mb=args.vram_cap, ctx=args.ctx,
             ub_grid=ub_grid, kv_grid=kv_grid,
             nkvo=args.nkvo, margin_mb=args.margin_mb,
-            spec_grid=spec_grid)
+            spec_grid=spec_grid, kv_spill=args.kv_spill)
     except PlacementError as e:
         print(f"moe-pick: placement failed: {e}", file=sys.stderr)
         return 2
@@ -295,7 +300,9 @@ def main(argv=None) -> int:
     ceiling_seq_len = args.ceiling_seq_len or n_predict
     if bw_ram is not None or bw_vram is not None:
         candidates = [annotate_candidate(
-            model, c, nkvo=args.nkvo, seq_len=ceiling_seq_len,
+            model, c,
+            nkvo=args.nkvo or c.get("kv_location") == "ram-spill",
+            seq_len=ceiling_seq_len,
             bw_ram_gbs=bw_ram, bw_vram_gbs=bw_vram) for c in candidates]
 
     run_header = {
@@ -306,7 +313,7 @@ def main(argv=None) -> int:
                    "version": _engine_version(engine_bin)},
         "machine": machine,
         "objective": args.objective, "ctx": args.ctx,
-        "vram_cap_mb": args.vram_cap, "nkvo": args.nkvo, "port": args.port,
+        "vram_cap_mb": args.vram_cap, "nkvo": args.nkvo, "kv_spill": args.kv_spill, "port": args.port,
         "runs": args.runs, "cooldown_s": args.cooldown,
         "ub_grid": ub_grid, "kv_grid": kv_grid, "spec_grid": spec_grid,
         "margin_mb": args.margin_mb, "limit": args.limit,

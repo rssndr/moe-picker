@@ -137,14 +137,21 @@ guess.
   Draft on GPU ≈ draft on CPU (43.5 vs 44.1). Spec at `-c 262144` OOMs
   (1846 MiB compute buffer) on the 8 GB card — large-ctx + spec needs
   smaller ctx or draft-KV offload flags.
-- **Auto KV offload discovered:** the distro build runs `-c 262144` q8_0
-  (KV = 10.89 GiB > 8 GB VRAM) with VRAM usage exactly equal to the
-  model-resident bytes (3.02 GiB at k=38) — KV lands in system RAM
-  automatically. The picker's feasibility model currently treats
-  KV-overflow as infeasible; for this engine version that is overly
-  conservative (the config runs at 32.8 t/s). KV location made no
-  measurable decode difference at short sequences (KV read per token is
-  small); it matters for the ceiling model at long sequences.
+- **Auto KV offload — refined with controlled experiments:** on the
+  distro build (10015), KV cache goes to RAM when it does not fit VRAM
+  headroom. Proof: at `-c 262144` (KV 10.6–10.9 GiB) VRAM stays **flat**
+  during a 2048-token generation (6866 MB throughout — 2048 tokens of KV
+  writes would add ~89 MB if KV were in VRAM). Load-time VRAM need is
+  **resident + compute buffers, not KV**: observed 6852 MB at `-cmoe`
+  (resident 2550 MB → ~4.3 GB compute buffers at `-b 4096 -fa on
+  -c 262144`); Tiel at k=36 (resident 4.37 GiB) OOMs on the 1812 MiB pp
+  compute buffer while k=39/40 load fine. Consequence: `--margin-mb`
+  must cover compute buffers, which scale with ctx/batch/fa (~4.3 GB at
+  262k/4096/fa; ~1.8 GB pp buffer alone at 262k/2048/no-fa). Delivered
+  as opt-in `--kv-spill` (v2.2): KV-overflow candidates fit iff
+  resident + margin <= cap, marked kv_location="ram-spill" with a ⚠
+  report label; live-validated (Tiel k=39 at 262k: 33.6 t/s, VRAM peak
+  7364 MB = resident + compute, KV in RAM — results/spill-demo/).
 - **Warmup A/B — cold run-1 NOT reproducible** (`results/warmup-ab/`):
   the v2 scout saw run 1 ~20% slow (26.0 → 31.2 → 33.2 t/s), which
   motivated a warmup fix. A controlled A/B on one Sage config (k=32,
