@@ -31,12 +31,28 @@ class CeilingError(Exception):
 
 
 def per_expert_bytes(model: dict) -> float:
-    """Average bytes per routed expert (expert-group total / expert_count)."""
+    """Average bytes per routed expert **per layer**
+    (expert-group total / (block_count × expert_count)).
+
+    Expert tensors are fused per layer (blk.N.ffn_*_exps covers all experts
+    of that layer), so the all-layers total must be divided by layers too.
+    """
     total = sum(t["n_bytes"] for t in model["tensors"] if t["group"] == "expert")
     n = model.get("expert_count") or 0
-    if not n or not total:
+    L = model.get("block_count") or 0
+    if not n or not L or not total:
         raise CeilingError("no routed-expert tensors or expert_count — not an MoE model")
-    return total / n
+    return total / (L * n)
+
+
+def _expert_bytes_by_layer(model: dict) -> list[int]:
+    """Routed-expert bytes per layer (handles non-uniform layers)."""
+    L = model["block_count"]
+    per_layer = [0] * L
+    for t in model["tensors"]:
+        if t["group"] == "expert" and t.get("layer") is not None:
+            per_layer[t["layer"]] += t["n_bytes"]
+    return per_layer
 
 
 def _group_bytes(model: dict, group: str, name_prefix: str | None = None) -> int:
@@ -56,10 +72,14 @@ def active_bytes(model: dict, candidate: dict, *, nkvo: bool = False,
     L = model["block_count"]
     k = min(candidate.get("ncmoe", 0), L)   # k == L means -cmoe (all CPU)
     used = model.get("expert_used_count") or 0
-    per_expert = per_expert_bytes(model)
+    n_experts = model.get("expert_count") or 0
+    if not n_experts:
+        raise CeilingError("expert_count missing — not an MoE model")
+    per_layer = _expert_bytes_by_layer(model)
 
-    ram_experts = k * used * per_expert
-    vram_experts = (L - k) * used * per_expert
+    # first k layers' routed experts live on CPU; active portion = top-`used`
+    ram_experts = sum(per_layer[:k]) / n_experts * used
+    vram_experts = sum(per_layer[k:]) / n_experts * used
     shared = _group_bytes(model, "shared_expert")      # always active, GPU
     attn = _group_bytes(model, "attn")                 # weights read every token
     output = _group_bytes(model, "embd", "output")     # logits over vocab

@@ -35,8 +35,8 @@ def _cand(ncmoe, kv="f16"):
 
 class TestPerExpertBytes(unittest.TestCase):
     def test_average(self):
-        # 2 layers × 200 B = 400 B over 4 experts = 100 B/expert
-        self.assertEqual(per_expert_bytes(_model()), 100.0)
+        # 400 B total over 2 layers × 4 experts = 50 B per expert per layer
+        self.assertEqual(per_expert_bytes(_model()), 50.0)
 
     def test_dense_raises(self):
         m = _model()
@@ -50,18 +50,18 @@ class TestActiveBytes(unittest.TestCase):
         a = active_bytes(_model(), _cand(0), seq_len=10)
         # ram: no CPU experts, KV on GPU → 0
         self.assertEqual(a["ram"], 0)
-        # vram: 2 layers × 2 used × 100 B + shared 60 + attn 200 + output 2000
+        # vram: 2 layers × 2 used × 50 B + shared 60 + attn 200 + output 2000
         #       + KV read = whole cache at seq_len 10 = 2 × 16 × 10 = 320
-        self.assertEqual(a["vram"], 400 + 60 + 200 + 2000 + 320)
+        self.assertEqual(a["vram"], 200 + 60 + 200 + 2000 + 320)
 
     def test_k1_half_cpu(self):
         a = active_bytes(_model(), _cand(1), seq_len=10)
-        self.assertEqual(a["ram"], 1 * 2 * 100)                    # 200
-        self.assertEqual(a["vram"], 200 + 60 + 200 + 2000 + 320)    # 2780
+        self.assertEqual(a["ram"], 1 * 2 * 50)                     # 100
+        self.assertEqual(a["vram"], 100 + 60 + 200 + 2000 + 320)    # 2680
 
     def test_k2_all_cpu_cmoe(self):
         a = active_bytes(_model(), _cand(2), seq_len=10)
-        self.assertEqual(a["ram"], 2 * 2 * 100)                    # 400
+        self.assertEqual(a["ram"], 2 * 2 * 50)                     # 200
         self.assertEqual(a["vram"], 60 + 200 + 2000 + 320)          # shared+attn+output+KV stay GPU
 
     def test_nkvo_moves_kv_to_ram(self):
@@ -102,7 +102,7 @@ class TestCeilingTps(unittest.TestCase):
 class TestAnnotate(unittest.TestCase):
     def test_fields_added(self):
         out = annotate_candidate(_model(), _cand(1), seq_len=10, bw_ram_gbs=18)
-        self.assertEqual(out["active_ram_bytes"], 200)
+        self.assertEqual(out["active_ram_bytes"], 100)
         self.assertIsNotNone(out["ceiling_tps"])
         self.assertEqual(out["ceiling_basis"], "ram-bandwidth")
         # original candidate untouched
