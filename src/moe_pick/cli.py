@@ -110,15 +110,18 @@ def warm_page_cache(shards: list[str], chunk_bytes: int = 8 << 20) -> float:
 
 def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[str],
                      kv_type: str, n_predict: int, log_path: str) -> tuple[float, dict]:
-    """Active probe: measure effective RAM bandwidth with an all-CPU decode.
+    """Active probe: measure effective RAM bandwidth for expert reads.
 
-    Config: -ngl 0 -cmoe -nkvo → every active byte (experts, shared, attn,
-    output, KV read) comes from RAM, so RAM is guaranteed to be the binding
-    constraint and BW_eff = active_ram_bytes × measured t/s. One extra server
-    load; warmup request discarded. Returns (bw_gbs, info dict).
+    Config: -ngl 99 -cmoe → routed experts on CPU (RAM), everything else
+    (attention, shared experts, output, KV) on GPU. This matches the
+    candidate regime where RAM expert reads bind. An all-CPU probe
+    (-ngl 0) was tried and rejected: it makes CPU *compute* the bottleneck
+    and underestimates bandwidth ~2.5× (measured 7.4 vs curve-implied 18).
+    BW_eff = active RAM expert bytes × measured t/s. One extra server load;
+    warmup request discarded. Returns (bw_gbs, info dict).
     """
     L = model["block_count"]
-    probe_flags = ["-ngl", "0", "-cmoe", "-nkvo"]
+    probe_flags = ["-ngl", "99", "-cmoe"]
     server = Server(engine_bin, model["path"], port=port, base_flags=base_flags)
     try:
         load_s = server.start(probe_flags, log_path)
@@ -129,9 +132,9 @@ def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[s
         if not tps:
             raise BenchError("calibration probe produced no decode t/s")
         cand = {"ncmoe": L, "kv": kv_type}   # -cmoe: all layers' experts on CPU
-        active = active_bytes(model, cand, nkvo=True, seq_len=n_predict)
+        active = active_bytes(model, cand, nkvo=False, seq_len=n_predict)
         bw = active["ram"] * tps / 1e9
-        info = {"config": "all-cpu (-ngl 0 -cmoe -nkvo)", "load_s": round(load_s, 1),
+        info = {"config": "experts-on-CPU (-ngl 99 -cmoe)", "load_s": round(load_s, 1),
                 "decode_tps": round(tps, 2), "n_predict": n_predict,
                 "active_ram_bytes": round(active["ram"]), "bw_ram_gbs": round(bw, 2)}
         return bw, info

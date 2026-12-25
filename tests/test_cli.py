@@ -230,11 +230,11 @@ class TestCliFitOnly(unittest.TestCase):
              mock.patch.object(cli, "run_candidate", return_value=[dict(record)]):
             rc = cli.main(argv)
         self.assertEqual(rc, 0)
-        # probe used the all-CPU config
+        # probe used the experts-on-CPU config (matches candidate regime)
         probe_flags = mock_server.start.call_args_list[0][0][0]
         self.assertIn("-cmoe", probe_flags)
-        self.assertIn("-nkvo", probe_flags)
         self.assertIn("-ngl", probe_flags)
+        self.assertNotIn("-nkvo", probe_flags)
         with open(os.path.join(tmp.name, "results.jsonl")) as f:
             records = [json.loads(line) for line in f if line.strip()]
         header = records[0]
