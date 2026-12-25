@@ -116,8 +116,22 @@ def ceiling_tps(active: dict, *, bw_ram_gbs: float | None = None,
 def annotate_candidate(model: dict, candidate: dict, *, nkvo: bool = False,
                        seq_len: int = 128, bw_ram_gbs: float | None = None,
                        bw_vram_gbs: float | None = None) -> dict:
-    """Return a copy of `candidate` with ceiling fields added."""
+    """Return a copy of `candidate` with ceiling fields added.
+
+    Spec-decode candidates (spec != "off") get no ceiling: the bandwidth
+    model does not know the draft acceptance rate, and guessing it would
+    violate the never-guess constraint. They are marked
+    basis="spec-not-modeled" instead (v2 part 1; a spec-aware ceiling
+    needs a measured acceptance rate).
+    """
     out = dict(candidate)
+    if out.get("spec") not in (None, "off"):
+        out["active_ram_bytes"] = None
+        out["active_vram_bytes"] = None
+        out["ceiling_tps"] = None
+        out["ceiling_basis"] = "spec-not-modeled"
+        out["ceiling_binding"] = None
+        return out
     active = active_bytes(model, candidate, nkvo=nkvo, seq_len=seq_len)
     ceil = ceiling_tps(active, bw_ram_gbs=bw_ram_gbs, bw_vram_gbs=bw_vram_gbs)
     out["active_ram_bytes"] = round(active["ram"])

@@ -284,9 +284,11 @@ ceiling pruning off (opt-in, v1), nkvo off (KV on GPU).
   `next_predict_count` aware). **Scout done (see NOTES.md validation
   log):** on the release binary MTP spec decode gives +33% decode t/s
   (33 → 44.1, n-max 3, draft on CPU, 83–87% acceptance) — the earlier
-  "no speedup" conclusion was a Debug-build artifact. Picker support
-  (spec variants in the candidate grid, draft-aware placement/ceiling)
-  not yet built.
+  "no speedup" conclusion was a Debug-build artifact. **Part 1 delivered
+  (r9):** `--spec-grid` adds spec variants to the candidate grid with
+  draft-KV-aware feasibility; live-validated through the picker itself
+  (off 36.7 → mtp3cpu 48.3 t/s, +32%, results/spec-grid-demo/). Spec
+  candidates get no ceiling annotation (acceptance rate unknown).
 - **v3** — llmp-driven objective: real context distribution → ctx target;
   prefill/decode balance → objective weights; results.jsonl becomes the
   collection-wide record format (see NOTES.md, Interface section).

@@ -90,6 +90,17 @@ Revision history:
   decode t/s × active RAM bytes = effective BW; recorded in
   `bench.calibration`, overrides `--bw-ram`. Live-validated: 20.1 GB/s,
   consistent with the 17.7–19.0 GB/s curve-implied range.
+- r9 (v2 part 1, spec grid): `enumerate_candidates` gains `spec_grid`
+  (default ["off"]); `SPEC_VARIANTS` = off / mtp1cpu / mtp3cpu / mtp3gpu
+  (flags verified against the distro binary's --help). Spec variants
+  require next_predict_count > 0 (PlacementError otherwise) and add the
+  MTP draft's own KV cache (kv_bytes over next_predict_count layers,
+  new `n_layers` param) to the VRAM budget; candidate records gain
+  `spec` and `draft_kv_bytes`. cli gains `--spec-grid` (recorded in the
+  run header). Ceiling annotation marks spec candidates
+  basis="spec-not-modeled" (acceptance rate unknown — never guess).
+  Live-validated on Sage-A1.5: off 36.7 t/s -> mtp3cpu 48.3 t/s (+32%)
+  at k=32, consistent at k=33/34 (results/spec-grid-demo/).
 - r8 (v1 ceiling, part 3): opt-in `--prune-by-ceiling` (+ `--prune-margin`,
   default 0.15) — during rounds ≥ 2 the cli skips remaining visits of
   already-measured candidates whose `ceiling_tps` < best measured decode
@@ -203,7 +214,7 @@ Run header (written once by cli):
  "ub_grid": [1024, 2048, 4096], "kv_grid": ["q8_0"]}
 ```
 
-Candidate record: `{"kind": "candidate", ...same fields as Interface 2...}`.
+Candidate record: `{"kind": "candidate", ...same fields as Interface 2...}`. (r9: + `spec`, `draft_kv_bytes`.)
 
 Measure record:
 

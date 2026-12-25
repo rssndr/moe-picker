@@ -161,6 +161,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="llama-server binary or the dir containing it")
     p.add_argument("--ub", default="1024 2048 4096", help="space-separated ub grid")
     p.add_argument("--kv", default="q8_0", help="space-separated KV type grid")
+    p.add_argument("--spec-grid", default="off", metavar="VARIANTS",
+                   help="space-separated spec-decode variants (v2): "
+                        "off mtp1cpu mtp3cpu mtp3gpu — requires an MTP model "
+                        "(next_predict_count > 0); default: off")
     p.add_argument("--runs", type=int, default=3, help="measured runs per battery visit")
     p.add_argument("--cooldown", type=float, default=20, help="seconds between requests")
     p.add_argument("--nkvo", action="store_true", help="keep KV cache on CPU (-nkvo)")
@@ -226,11 +230,13 @@ def main(argv=None) -> int:
 
     ub_grid = [int(x) for x in args.ub.split()]
     kv_grid = args.kv.split()
+    spec_grid = args.spec_grid.split()
     try:
         candidates = enumerate_candidates(
             model, vram_cap_mb=args.vram_cap, ctx=args.ctx,
             ub_grid=ub_grid, kv_grid=kv_grid,
-            nkvo=args.nkvo, margin_mb=args.margin_mb)
+            nkvo=args.nkvo, margin_mb=args.margin_mb,
+            spec_grid=spec_grid)
     except PlacementError as e:
         print(f"moe-pick: placement failed: {e}", file=sys.stderr)
         return 2
@@ -297,7 +303,7 @@ def main(argv=None) -> int:
         "objective": args.objective, "ctx": args.ctx,
         "vram_cap_mb": args.vram_cap, "nkvo": args.nkvo, "port": args.port,
         "runs": args.runs, "cooldown_s": args.cooldown,
-        "ub_grid": ub_grid, "kv_grid": kv_grid,
+        "ub_grid": ub_grid, "kv_grid": kv_grid, "spec_grid": spec_grid,
         "margin_mb": args.margin_mb, "limit": args.limit,
         "rounds": args.rounds, "order": args.order,
         "bench": {"n_predict": n_predict, "extra_flags": extra_flags,

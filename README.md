@@ -16,7 +16,8 @@ module interfaces: `V0-BUILD.md`.
   [--prefill-file ~/projects/bench/engine-comparison/prefill.txt] \
   [--limit N] [--fit-only] [--no-warm] [--out-dir DIR] [--margin-mb 512] \
   [--bw-ram 18] [--bw-vram 300] [--ceiling-seq-len 128] \
-  [--calibrate-bandwidth] [--prune-by-ceiling] [--prune-margin 0.15]
+  [--calibrate-bandwidth] [--prune-by-ceiling] [--prune-margin 0.15] \
+  [--spec-grid "off mtp1cpu mtp3cpu mtp3gpu"]
 ```
 
 Outputs (in `--out-dir`, default `run-<timestamp>`): `results.jsonl`
@@ -51,6 +52,13 @@ remaining visits of already-measured candidates whose ceiling is more than
 without ceiling data are never pruned. v1 complete: ceiling model
 validated against the live k-curve and cross-checked against llama-bench
 (server telemetry within ~6% — see NOTES.md validation log).
+
+**Spec decode (v2 part 1):** `--spec-grid "off mtp3cpu"` adds MTP
+draft variants to the candidate grid (requires a model with
+`next_predict_count > 0`; the draft's own KV cache is added to the VRAM
+budget). Live on Sage-A1.5: **off 36.7 t/s → mtp3cpu 48.3 t/s (+32%)**
+at k=32 — spec candidates carry no ceiling annotation (acceptance rate
+unknown a priori). See results/spec-grid-demo/.
 
 **Session warm:** before benchmarking, the picker reads every model shard
 once (`bench.page_cache_warm_s` in the header) so measured runs don't

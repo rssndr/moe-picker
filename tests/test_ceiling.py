@@ -111,6 +111,21 @@ class TestAnnotate(unittest.TestCase):
 
 
 
+
+    def test_spec_candidate_not_modeled(self):
+        """v2: spec candidates get no ceiling (acceptance rate unknown)."""
+        m = _model()
+        cand = {"ncmoe": 2, "kv": "f16", "spec": "mtp3cpu"}
+        out = annotate_candidate(m, cand, seq_len=64, bw_ram_gbs=18.0)
+        self.assertIsNone(out["ceiling_tps"])
+        self.assertEqual(out["ceiling_basis"], "spec-not-modeled")
+        self.assertIsNone(out["ceiling_binding"])
+        # off candidates still annotated normally
+        off = annotate_candidate(m, {"ncmoe": 2, "kv": "f16", "spec": "off"},
+                                 seq_len=64, bw_ram_gbs=18.0)
+        self.assertIsNotNone(off["ceiling_tps"])
+
+
 class TestShouldPrune(unittest.TestCase):
     """Opt-in adaptive pruning gate (v1)."""
 

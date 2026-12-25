@@ -3,6 +3,7 @@
 import unittest
 
 from src.moe_pick.placement import (
+    SPEC_VARIANTS,
     PlacementError,
     enumerate_candidates,
     kv_bytes,
@@ -16,7 +17,7 @@ def make_model(L=4, attn_bytes=1000, expert_bytes=5000, embd_bytes=2000,
                shared_ffn=0, shared_bytes=0, latent=None,
                with_other_tensor=False, expert_count=8,
                attn_k_out_dim=None, embedding_length=2048,
-               with_attn_k_tensor=True):
+               with_attn_k_tensor=True, next_predict_count=0):
     """Build a synthetic model.json dict per V0-BUILD.md Interface 1 (r3/r4).
 
     Each layer gets one 'attn' tensor (named attn_k.weight with dims
@@ -91,7 +92,7 @@ def make_model(L=4, attn_bytes=1000, expert_bytes=5000, embd_bytes=2000,
         "head_count": 8,
         "head_count_kv": head_count_kv,
         "head_dim": head_dim,
-        "next_predict_count": 0,
+        "next_predict_count": next_predict_count,
         "tensors": tensors,
     }
 
@@ -468,6 +469,114 @@ class TestPlacementErrors(unittest.TestCase):
                                      ub_grid=[128], kv_grid=["f16"])
         self.assertEqual(len(cands), 3)
 
+
+
+class TestSpecGrid(unittest.TestCase):
+    """v2 part 1: spec-decode variants in the candidate grid."""
+
+    def test_kv_bytes_n_layers(self):
+        m = make_model(L=4, head_count_kv=2, head_dim=64)
+        full = kv_bytes(m, 1024, "f16")
+        self.assertEqual(kv_bytes(m, 1024, "f16", n_layers=1), full // 4)
+        self.assertEqual(kv_bytes(m, 1024, "f16", n_layers=0), 0)
+
+    def test_default_grid_unchanged(self):
+        m = make_model(L=4, next_predict_count=1)
+        cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                     ub_grid=[512], kv_grid=["f16"])
+        self.assertTrue(all(c["spec"] == "off" for c in cands))
+        self.assertTrue(all(c["draft_kv_bytes"] == 0 for c in cands))
+        self.assertEqual(len(cands), 5)
+
+    def test_spec_variants_emit_flags_and_draft_kv(self):
+        m = make_model(L=4, next_predict_count=1)
+        cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                     ub_grid=[512], kv_grid=["f16"],
+                                     spec_grid=["off", "mtp3cpu"])
+        self.assertEqual(len(cands), 10)  # 5 k x 2 spec
+        by = {(c["ncmoe"], c["spec"]): c for c in cands}
+        off = by[(2, "off")]
+        spec = by[(2, "mtp3cpu")]
+        self.assertEqual(off["flags"], ["-ngl", "99", "-ncmoe", "2", "-ub", "512",
+                                        "--cache-type-k", "f16", "--cache-type-v", "f16"])
+        self.assertEqual(spec["flags"][-5:], SPEC_VARIANTS["mtp3cpu"])
+        self.assertIn("--spec-draft-cpu-moe", spec["flags"])
+        # draft KV = 1 layer of the 4-layer model
+        self.assertEqual(spec["draft_kv_bytes"], off["kv_bytes"] // 4)
+        self.assertEqual(off["draft_kv_bytes"], 0)
+        self.assertEqual(spec["total_bytes"],
+                         off["total_bytes"] + spec["draft_kv_bytes"])
+
+    def test_all_variants_flag_shapes(self):
+        m = make_model(L=4, next_predict_count=2)
+        cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                     ub_grid=[512], kv_grid=["f16"],
+                                     spec_grid=["mtp1cpu", "mtp3cpu", "mtp3gpu"])
+        self.assertEqual(len(cands), 15)
+        for c in cands:
+            self.assertIn("--spec-type", c["flags"])
+            self.assertIn("draft-mtp", c["flags"])
+        n_max = {c["spec"]: c["flags"][c["flags"].index("--spec-draft-n-max") + 1]
+                 for c in cands}
+        self.assertEqual(n_max, {"mtp1cpu": "1", "mtp3cpu": "3", "mtp3gpu": "3"})
+        has_cmoed = {c["spec"]: "--spec-draft-cpu-moe" in c["flags"] for c in cands}
+        self.assertEqual(has_cmoed, {"mtp1cpu": True, "mtp3cpu": True, "mtp3gpu": False})
+        # draft KV scales with next_predict_count=2
+        self.assertEqual(cands[0]["draft_kv_bytes"],
+                         kv_bytes(m, 1024, "f16", n_layers=2))
+
+    def test_draft_kv_tips_feasibility(self):
+        # cap sized so the off candidate fits but the spec candidate
+        # (same config + draft KV) does not. ctx=4096 makes the draft KV
+        # 2 MiB so an integer-MiB cap separates the two.
+        m = make_model(L=4, next_predict_count=1)
+        probe = enumerate_candidates(m, vram_cap_mb=100000, ctx=4096,
+                                     ub_grid=[512], kv_grid=["f16"],
+                                     margin_mb=0)
+        off = next(c for c in probe if c["ncmoe"] == 4)
+        need_off = off["resident_bytes"] + off["kv_bytes"]
+        need_spec = need_off + off["kv_bytes"] // 4
+        cap_mb = -(-need_off // _MiB)  # ceil: off fits
+        self.assertLess(cap_mb * _MiB, need_spec)  # ...but spec does not
+        cands = enumerate_candidates(m, vram_cap_mb=cap_mb, ctx=4096,
+                                     ub_grid=[512], kv_grid=["f16"],
+                                     margin_mb=0, spec_grid=["off", "mtp3cpu"])
+        by = {(c["ncmoe"], c["spec"]): c for c in cands}
+        self.assertTrue(by[(4, "off")]["fits"])
+        self.assertFalse(by[(4, "mtp3cpu")]["fits"])
+        self.assertIn("draft KV", by[(4, "mtp3cpu")]["notes"])
+        self.assertEqual(by[(4, "mtp3cpu")]["flags"], [])
+
+    def test_nkvo_zeroes_draft_kv_vram_side(self):
+        m = make_model(L=4, next_predict_count=1)
+        cands = enumerate_candidates(m, vram_cap_mb=1, ctx=1024,
+                                     ub_grid=[512], kv_grid=["f16"],
+                                     nkvo=True, margin_mb=0,
+                                     spec_grid=["mtp3cpu"])
+        # KV and draft KV both on CPU: only resident + margin counts
+        c = next(c for c in cands if c["ncmoe"] == 4)
+        self.assertEqual(c["kv_location"], "cpu")
+        self.assertGreater(c["draft_kv_bytes"], 0)
+
+    def test_spec_requires_mtp_model(self):
+        m = make_model(L=4, next_predict_count=0)
+        with self.assertRaises(PlacementError):
+            enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                 ub_grid=[512], kv_grid=["f16"],
+                                 spec_grid=["mtp3cpu"])
+
+    def test_unknown_variant_raises(self):
+        m = make_model(L=4, next_predict_count=1)
+        with self.assertRaises(PlacementError):
+            enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                 ub_grid=[512], kv_grid=["f16"],
+                                 spec_grid=["eagle3"])
+
+    def test_spec_variants_constant(self):
+        self.assertEqual(SPEC_VARIANTS["off"], [])
+        for name, flags in SPEC_VARIANTS.items():
+            if name != "off":
+                self.assertIn("--spec-type", flags)
 
 if __name__ == "__main__":
     unittest.main()

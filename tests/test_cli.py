@@ -15,7 +15,7 @@ from unittest import mock
 from moe_pick import cli
 
 
-def _synthetic_model() -> dict:
+def _synthetic_model(next_predict_count: int = 0) -> dict:
     """A small qwen3moe-like model dict per V0-BUILD.md Interface 1.
 
     head_count=32, head_count_kv=8, head_dim=128, embd=4096; attn_k/v
@@ -52,7 +52,7 @@ def _synthetic_model() -> dict:
         "expert_shared_feed_forward_length": 0, "expert_latent_length": None,
         "context_length": 32768, "embedding_length": 4096,
         "head_count": 32, "head_count_kv": 8, "head_dim": 128,
-        "next_predict_count": 0, "tensors": tensors,
+        "next_predict_count": next_predict_count, "tensors": tensors,
     }
 
 
@@ -331,6 +331,27 @@ class TestCliFitOnly(unittest.TestCase):
             records = [json.loads(l) for l in f if l.strip()]
         self.assertFalse(any(r.get("phase") == "pruned" for r in records))
         self.assertFalse(records[0]["bench"]["prune_by_ceiling"])
+
+
+    def test_spec_grid_recorded_and_candidates_emit_flags(self):
+        rc, out_dir = self._run(["--spec-grid", "off mtp3cpu", "--fit-only"],
+                                model=_synthetic_model(next_predict_count=1))
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            records = [json.loads(l) for l in f if l.strip()]
+        self.assertEqual(records[0]["spec_grid"], ["off", "mtp3cpu"])
+        cands = [r for r in records if r["kind"] == "candidate"]
+        self.assertEqual(len(cands), 20)  # 5 k x 2 ub x 2 spec (1 kv)
+        spec = [c for c in cands if c["spec"] == "mtp3cpu"]
+        self.assertEqual(len(spec), 10)
+        for c in spec:
+            if c["fits"]:
+                self.assertIn("--spec-type", c["flags"])
+                self.assertGreater(c["draft_kv_bytes"], 0)
+
+    def test_spec_grid_rejected_for_non_mtp_model(self):
+        rc, _ = self._run(["--spec-grid", "mtp3cpu", "--fit-only"])
+        self.assertEqual(rc, 2)
 
 if __name__ == "__main__":
     unittest.main()

@@ -106,7 +106,8 @@ def _type_traits(kv_type: str) -> tuple[int, int]:
         ) from None
 
 
-def kv_bytes(model: dict, ctx: int, kv_type: str) -> int:
+def kv_bytes(model: dict, ctx: int, kv_type: str,
+             n_layers: int | None = None) -> int:
     """KV cache bytes for the given context length and KV quant type.
 
     Per layer, K and V each hold head_count_kv * head_dim elements per
@@ -120,7 +121,9 @@ def kv_bytes(model: dict, ctx: int, kv_type: str) -> int:
     silently misestimating with a ceil over the flattened total.
 
     Single sequence (-np 1) assumed; compute buffer is not included here
-    (folded into margin_mb by enumerate_candidates).
+    (folded into margin_mb by enumerate_candidates). n_layers defaults to
+    the model's block_count; pass next_predict_count for the MTP draft
+    model's own KV cache (v2 spec candidates).
     """
     blck_size, type_size = _type_traits(kv_type)
     n_embd_k_gqa = model["head_count_kv"] * model["head_dim"]
@@ -135,7 +138,7 @@ def kv_bytes(model: dict, ctx: int, kv_type: str) -> int:
     elements_per_matrix = n_embd_k_gqa * ctx
     blocks = -(-elements_per_matrix // blck_size)  # ceil division
     per_layer = 2 * blocks * type_size  # K + V
-    return model["block_count"] * per_layer
+    return (n_layers if n_layers is not None else model["block_count"]) * per_layer
 
 
 def _cross_check_head_dim(model: dict) -> None:
@@ -230,6 +233,20 @@ def _layer_bytes(model: dict) -> tuple[list[int], list[int], int, int, int]:
     return attn, expert, embd, other, shared
 
 
+SPEC_VARIANTS = {
+    "off": [],
+    "mtp1cpu": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "1",
+                "--spec-draft-cpu-moe"],
+    "mtp3cpu": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3",
+                "--spec-draft-cpu-moe"],
+    "mtp3gpu": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"],
+}
+"""v2 spec-decode variants (MTP draft). Verified against the distro
+binary's --help (10015): --spec-type draft-mtp, --spec-draft-n-max N,
+--spec-draft-cpu-moe (-cmoed). Scout results (NOTES.md): mtp3cpu gave
++33% decode t/s over off on Sage-A1.5; draft GPU ~= draft CPU."""
+
+
 def _placement_flags(k: int, L: int, ub: int, kv_type: str) -> list[str]:
     """Canonical flag list for ncmoe=k (verified against arg.cpp).
 
@@ -252,29 +269,57 @@ def _placement_flags(k: int, L: int, ub: int, kv_type: str) -> list[str]:
 
 def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                          ub_grid: list[int], kv_grid: list[str],
-                         nkvo: bool = False, margin_mb: int = 512) -> list[dict]:
-    """Enumerate the ncmoe × ub × KV frontier per V0-BUILD.md Interface 2.
+                         nkvo: bool = False, margin_mb: int = 512,
+                         spec_grid: list[str] | None = None) -> list[dict]:
+    """Enumerate the ncmoe × ub × KV (× spec) frontier per V0-BUILD.md Interface 2.
 
     Emits every candidate (feasible or not) with canonical flags.
     Raises PlacementError on latent experts, dense models, head_dim
-    metadata/shape mismatches, and unaligned KV rows. Shared experts are
+    metadata/shape mismatches, unaligned KV rows, unknown spec variants,
+    and spec variants requested for a model without an MTP draft
+    (next_predict_count == 0). Shared experts are
     supported: their bytes are GPU-resident for every k (the -ncmoe/-cmoe
     override regex covers routed experts only) and are included in the
     resident base.
 
-    Budget: resident(k) + KV_vram + margin <= vram_cap, where
-    resident(k) = (L−k)·expert_bytes + attn + embd + other + shared_expert
-    (first k layers' routed experts on CPU via -ncmoe k / -cmoe; shared
-    experts stay on GPU for every k) and KV_vram = kv_bytes(...) or 0
-    when nkvo=True (KV cache entirely on CPU via -nkvo; recorded in the
-    candidate's kv_location field). -nkvo is a run-level base flag added
-    by cli, not a per-candidate flag.
+    Budget: resident(k) + KV_vram + draft_KV_vram + margin <= vram_cap,
+    where resident(k) = (L−k)·expert_bytes + attn + embd + other +
+    shared_expert (first k layers' routed experts on CPU via -ncmoe k /
+    -cmoe; shared experts stay on GPU for every k), KV_vram =
+    kv_bytes(...) or 0 when nkvo=True (KV cache entirely on CPU via
+    -nkvo; recorded in the candidate's kv_location field), and
+    draft_KV_vram = the MTP draft model's own KV cache
+    (kv_bytes over next_predict_count layers) for spec variants != "off"
+    (0 for "off"; also 0 under nkvo). -nkvo is a run-level base flag
+    added by cli, not a per-candidate flag.
+
+    spec_grid (v2 part 1): list of variant names from SPEC_VARIANTS,
+    default ["off"]. Spec variants multiply the grid innermost
+    (k → ub → kv → spec). The MTP draft weights themselves (nextn.*
+    tensors) are tiny and already counted in the resident "other" group;
+    the draft compute graph is engine-internal and covered by margin_mb
+    (the v2 scout measured a 1846 MiB graph buffer at -c 262144 — large
+    ctx + spec can OOM even when this budget says fits; bench records
+    such failures honestly as error records).
 
     Assumptions: single sequence (-np 1); compute buffer folded into
     margin_mb.
     """
     _validate_model(model)
+    spec_grid = list(spec_grid) if spec_grid else ["off"]
+    for variant in spec_grid:
+        if variant not in SPEC_VARIANTS:
+            raise PlacementError(
+                f"unknown spec variant {variant!r}; expected one of "
+                f"{sorted(SPEC_VARIANTS)}"
+            )
+    if any(v != "off" for v in spec_grid) and not model.get("next_predict_count"):
+        raise PlacementError(
+            "spec variants require an MTP draft model "
+            "(next_predict_count == 0 for this model)"
+        )
     L = model["block_count"]
+    n_draft_layers = model.get("next_predict_count") or 0
     attn, expert, embd, other, shared = _layer_bytes(model)
 
     vram_cap_bytes = vram_cap_mb * _MiB
@@ -296,40 +341,52 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
         resident_bytes = base_resident + suffix_expert[k]
         for ub in ub_grid:
             for kv_type in kv_grid:
-                cid += 1
                 kv = kv_bytes(model, ctx, kv_type)
                 # nkvo=True: entire KV cache on CPU (-nkvo), excluded from
                 # the VRAM budget.
                 kv_vram = 0 if nkvo else kv
-                total_bytes = resident_bytes + kv
-                vram_needed = resident_bytes + kv_vram + margin_bytes
-                fits = vram_needed <= vram_cap_bytes
-                if fits:
-                    flags = _placement_flags(k, L, ub, kv_type)
-                    notes = ""
-                else:
-                    flags = []
-                    shortfall_mb = (vram_needed - vram_cap_bytes) / _MiB
-                    notes = (
-                        f"infeasible: resident {resident_bytes/_MiB:.0f} MiB + "
-                        f"KV {kv_vram/_MiB:.0f} MiB (vram-side) + margin "
-                        f"{margin_mb} MiB exceeds cap {vram_cap_mb} MiB by "
-                        f"{shortfall_mb:.0f} MiB"
-                    )
-                candidates.append({
-                    "id": cid,
-                    "ncmoe": k,
-                    "ngl": _NGL,
-                    "ub": ub,
-                    "kv": kv_type,
-                    "ctx": ctx,
-                    "fits": fits,
-                    "resident_bytes": resident_bytes,
-                    "kv_bytes": kv,
-                    "total_bytes": total_bytes,
-                    "vram_cap_bytes": vram_cap_bytes,
-                    "kv_location": "cpu" if nkvo else "vram",
-                    "flags": flags,
-                    "notes": notes,
-                })
+                for variant in spec_grid:
+                    cid += 1
+                    draft_kv = (kv_bytes(model, ctx, kv_type,
+                                         n_layers=n_draft_layers)
+                                if variant != "off" else 0)
+                    draft_kv_vram = 0 if nkvo else draft_kv
+                    total_bytes = resident_bytes + kv + draft_kv
+                    vram_needed = (resident_bytes + kv_vram + draft_kv_vram
+                                   + margin_bytes)
+                    fits = vram_needed <= vram_cap_bytes
+                    if fits:
+                        flags = (_placement_flags(k, L, ub, kv_type)
+                                 + SPEC_VARIANTS[variant])
+                        notes = ""
+                    else:
+                        flags = []
+                        shortfall_mb = (vram_needed - vram_cap_bytes) / _MiB
+                        notes = (
+                            f"infeasible: resident {resident_bytes/_MiB:.0f} MiB + "
+                            f"KV {kv_vram/_MiB:.0f} MiB"
+                            + (f" + draft KV {draft_kv_vram/_MiB:.0f} MiB"
+                               if draft_kv_vram else "")
+                            + f" (vram-side) + margin "
+                            f"{margin_mb} MiB exceeds cap {vram_cap_mb} MiB by "
+                            f"{shortfall_mb:.0f} MiB"
+                        )
+                    candidates.append({
+                        "id": cid,
+                        "ncmoe": k,
+                        "ngl": _NGL,
+                        "ub": ub,
+                        "kv": kv_type,
+                        "spec": variant,
+                        "ctx": ctx,
+                        "fits": fits,
+                        "resident_bytes": resident_bytes,
+                        "kv_bytes": kv,
+                        "draft_kv_bytes": draft_kv,
+                        "total_bytes": total_bytes,
+                        "vram_cap_bytes": vram_cap_bytes,
+                        "kv_location": "cpu" if nkvo else "vram",
+                        "flags": flags,
+                        "notes": notes,
+                    })
     return candidates
