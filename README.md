@@ -14,7 +14,7 @@ module interfaces: `V0-BUILD.md`.
   [--n-predict 256] [--extra-flags "-fa on -b 4096"] \
   [--objective decode|balanced|prefill|load] \
   [--prefill-file ~/projects/bench/engine-comparison/prefill.txt] \
-  [--limit N] [--fit-only] [--out-dir DIR] [--margin-mb 512]
+  [--limit N] [--fit-only] [--no-warm] [--out-dir DIR] [--margin-mb 512]
 ```
 
 Outputs (in `--out-dir`, default `run-<timestamp>`): `results.jsonl`
@@ -25,14 +25,22 @@ recommended command), `logs/` (per-candidate server stderr).
 loading any model — useful for checking pruning before spending load time.
 
 **Protocol honesty:** absolute t/s numbers are only comparable within the
-same protocol. Generation length (`--n-predict`, default 64) matters a lot —
-short generations understate sustained speed because per-run fixed overheads
-(CUDA graph capture, request setup) don't amortize. Loading strategy
+same protocol. Tested on this machine (experiment A, one server load):
+generation length 64→1024 tokens made **no measurable difference** to
+sustained decode t/s — but `--n-predict` is still recorded
+(`bench.n_predict`) so runs stay comparable. Loading strategy
 (`--extra-flags "--load-mode none"` etc.), `-fa`, and `-b` also change
-absolute numbers. The run header records all of these (`bench.n_predict`,
-`bench.extra_flags`, `margin_mb`, …) so runs stay comparable and
-honest. To reproduce real-world usage numbers, match your usual flags via
-`--extra-flags` and use a realistic `--n-predict`.
+absolute numbers and are recorded (`bench.extra_flags`, `margin_mb`, …).
+To reproduce real-world usage numbers, match your usual flags via
+`--extra-flags`. **Always benchmark the binary you actually run** — a
+Debug build with SIMD disabled measured 4× slower than the release build
+on identical flags (found the hard way).
+
+**Session warm:** before benchmarking, the picker reads every model shard
+once (`bench.page_cache_warm_s` in the header) so measured runs don't
+page-fault mid-generation — the first visits of a session otherwise run
+~15% cold (found in the k-sweep: first visits depressed, warm repeats
+fastest). Skip with `--no-warm`.
 
 ## Pipeline
 

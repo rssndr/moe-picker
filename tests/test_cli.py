@@ -118,6 +118,7 @@ class TestCliFitOnly(unittest.TestCase):
              mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
              mock.patch.object(cli, "_engine_version", return_value="v-test"), \
              mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "warm_page_cache", return_value=12.3), \
              mock.patch.object(cli, "Server") as MockServer, \
              mock.patch.object(cli, "ClockSampler"), \
              mock.patch.object(cli, "run_candidate",
@@ -134,8 +135,45 @@ class TestCliFitOnly(unittest.TestCase):
         self.assertEqual(header["margin_mb"], 256)
         self.assertEqual(header["bench"]["n_predict"], 256)
         self.assertEqual(header["bench"]["extra_flags"], ["-fa", "on", "-b", "4096"])
+        self.assertEqual(header["bench"]["page_cache_warm_s"], 12.3)
         self.assertEqual(header["rounds"], 1)
         self.assertEqual(header["limit"], 1)
+
+    def test_no_warm_skips_page_cache_warm(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "100000",
+                "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
+                "--out-dir", tmp.name, "--limit", "1", "--rounds", "1",
+                "--runs", "1", "--cooldown", "0", "--no-warm"]
+        record = {"kind": "measure", "candidate_id": 1, "order": None,
+                  "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
+                  "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
+                  "clock_avg_mhz": 1000.0, "throttle": False, "error": None}
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "warm_page_cache") as mock_warm, \
+             mock.patch.object(cli, "Server"), \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "run_candidate", return_value=[dict(record)]):
+            rc = cli.main(argv)
+        self.assertEqual(rc, 0)
+        mock_warm.assert_not_called()
+        with open(os.path.join(tmp.name, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertIsNone(header["bench"]["page_cache_warm_s"])
+
+    def test_warm_page_cache_readsWhole_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "m.gguf")
+            with open(p, "wb") as f:
+                f.write(b"x" * (3 * 1024 * 1024 + 123))  # not chunk-aligned
+            t = cli.warm_page_cache([p], chunk_bytes=1 << 20)
+            self.assertGreaterEqual(t, 0.0)
+            self.assertLess(t, 5.0)
 
     def test_ingest_failure_returns_2(self):
         from moe_pick.gguf import ModelError

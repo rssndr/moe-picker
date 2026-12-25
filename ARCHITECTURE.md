@@ -154,6 +154,12 @@ Per candidate:
   all-A-then-all-B: thermal drift over a long session otherwise confounds
   every comparison. Non-optional since v0; retrofitting it later would
   invalidate comparability with earlier runs.
+- **Session page-cache warm** (v0.2, from live k-sweep data): read every
+  shard once before the plan (`--no-warm` to skip; duration recorded as
+  `bench.page_cache_warm_s`). Without it the first visits of a session run
+  cold — each visit's short warmup touches only a fraction of the experts,
+  and the sweep showed first visits ~15% slower than warm repeats of the
+  same candidate, which can wrongly dominate them out of the Pareto front.
 - **Warm-up run discarded** (page cache, JIT/compile, clock ramp).
 - **N measured runs, take median** (default N=3–5).
 - **Thermal discipline** — laptop-specific, non-optional:
@@ -164,12 +170,15 @@ Per candidate:
   Without this, the "winner" is whichever config throttles least.
 - Fixed prompt set: decode = short prompt × long generation; prefill = large
   text (the `engine-comparison/prefill.txt` pattern, ~15k tokens).
-- **Generation length is first-order** (learned from live benchmarking):
-  short generations (64 tokens) understate sustained t/s because per-run
-  fixed overheads (CUDA graph capture, request setup) don't amortize.
-  `--n-predict` controls it; the run header records it (`bench.n_predict`)
-  so absolute numbers stay comparable. Loading strategy and `-fa`/`-b` are
-  passed through `--extra-flags` and recorded (`bench.extra_flags`).
+- **Generation length** — tested live (experiment A, one server load,
+  64→1024 tokens): **no measurable effect** on sustained decode t/s.
+  `--n-predict` exists and is recorded (`bench.n_predict`) for
+  comparability, not because it changes the number. Loading strategy and
+  `-fa`/`-b` are passed through `--extra-flags` and recorded
+  (`bench.extra_flags`). **Engine binary matters enormously**: a Debug
+  build with SIMD disabled measured 4× slower than the release build on
+  identical flags — always benchmark the binary you actually run, and
+  check `engine.version` in the run header.
 - Telemetry from llama-server (`timings.*` in response / `/props`), parsed
   like `engine-comparison/bench.py` does. **Caveat (v1):** server t/s
   includes HTTP/scheduling overhead, so "measured vs ceiling" conflates

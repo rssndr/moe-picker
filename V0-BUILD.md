@@ -20,9 +20,15 @@ Revision history:
   (generation length per measured run) and `--extra-flags` (raw passthrough:
   `-fa`, `-b`, `--load-mode`, …); run header now records `margin_mb`,
   `limit`, `rounds`, `order`, and `bench{n_predict, extra_flags}` so
-  absolute numbers stay comparable across runs. Generation length is a
-  first-order protocol parameter: short generations understate sustained
-  t/s (per-run fixed overheads don't amortize).
+  absolute numbers stay comparable across runs. (Experiment A later showed
+  generation length 64→1024 has no measurable effect on sustained t/s —
+  the flag is kept for comparability, not because it changes numbers.)
+- r6 (session warm, post k-sweep): cli reads all shards once before
+  benchmarking (`warm_page_cache`, `--no-warm` to skip, duration recorded
+  as `bench.page_cache_warm_s`) — the sweep showed first visits of a
+  session run ~15% cold because per-visit warmups only touch a fraction
+  of the experts. Also: engine `version` string recorded in the run header
+  (r5.1) after the Debug-build-vs-release-binary incident.
 
 ## v0 scope (from ARCHITECTURE.md phasing)
 

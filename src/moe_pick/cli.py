@@ -81,6 +81,23 @@ def _machine_snapshot(hwprobe_bin: str | None = None):
     return None
 
 
+def warm_page_cache(shards: list[str], chunk_bytes: int = 8 << 20) -> float:
+    """Sequentially read every shard once; returns seconds taken.
+
+    Faults all model pages into the OS page cache before benchmarking, so
+    measured runs don't page-fault mid-generation. Without this, the first
+    visits of a session run cold: each visit's short warmup only touches a
+    fraction of the experts, and the k-sweep showed first visits ~15% slower
+    than warm repeats of the same candidate.
+    """
+    t0 = time.monotonic()
+    for shard in shards:
+        with open(shard, "rb") as f:
+            while f.read(chunk_bytes):
+                pass
+    return time.monotonic() - t0
+
+
 def _error_record(cid: int, order: int, msg: str) -> dict:
     return {"kind": "measure", "candidate_id": cid, "order": order,
             "phase": "load", "run": 0, "ttft_ms": None, "decode_tps": None,
@@ -122,6 +139,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", default=None, help="results.jsonl path (default <out-dir>/results.jsonl)")
     p.add_argument("--fit-only", action="store_true",
                    help="enumerate the frontier and write the report without benchmarking")
+    p.add_argument("--no-warm", action="store_true",
+                   help="skip the session page-cache warm (default: read all shards once "
+                        "before benchmarking to avoid cold-start bias)")
     return p
 
 
@@ -151,6 +171,16 @@ def main(argv=None) -> int:
 
     n_predict = args.n_predict if args.n_predict is not None else BENCH_N_PREDICT
     extra_flags = shlex.split(args.extra_flags)
+
+    # Session page-cache warm: read all shards once before benchmarking so
+    # measured runs don't page-fault mid-generation (cold-start bias).
+    warm_s = None
+    if not args.fit_only and not args.no_warm and any(c["fits"] for c in candidates):
+        print("moe-pick: warming page cache (reading all shards once)...",
+              file=sys.stderr)
+        warm_s = warm_page_cache(model["shards"])
+        print(f"moe-pick: page cache warm in {warm_s:.1f}s", file=sys.stderr)
+
     engine_bin = _resolve_engine_bin(args.engine_bin)
     run_header = {
         "kind": "run", "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -165,7 +195,8 @@ def main(argv=None) -> int:
         "ub_grid": ub_grid, "kv_grid": kv_grid,
         "margin_mb": args.margin_mb, "limit": args.limit,
         "rounds": args.rounds, "order": args.order,
-        "bench": {"n_predict": n_predict, "extra_flags": extra_flags},
+        "bench": {"n_predict": n_predict, "extra_flags": extra_flags,
+                  "page_cache_warm_s": (round(warm_s, 1) if warm_s is not None else None)},
     }
     with open(results_path, "w", encoding="utf-8") as f:
         f.write(json.dumps(run_header) + "\n")
