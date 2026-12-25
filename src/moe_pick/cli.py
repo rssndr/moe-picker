@@ -67,7 +67,13 @@ def _engine_commit(engine_bin: str):
 
 
 def _machine_snapshot(hwprobe_bin: str | None = None):
-    """hwprobe --json output if a hwprobe binary is found, else None."""
+    """Machine snapshot: hwprobe --json if available, plus /proc/loadavg.
+
+    loadavg matters for cross-session comparability: ambient system load
+    moved absolute t/s ~20% between an idle-midnight sweep and a
+    working-hours sweep on identical configs.
+    """
+    snap = {"loadavg": [round(x, 2) for x in os.getloadavg()]}
     candidates = [hwprobe_bin, shutil.which("hwprobe"),
                   os.path.expanduser("~/projects/hwprobe/target/release/hwprobe"),
                   os.path.expanduser("~/projects/hwprobe/target/debug/hwprobe")]
@@ -77,10 +83,11 @@ def _machine_snapshot(hwprobe_bin: str | None = None):
                 res = subprocess.run([binary, "--json"], capture_output=True,
                                      text=True, timeout=30)
                 if res.returncode == 0:
-                    return json.loads(res.stdout)
+                    snap["hwprobe"] = json.loads(res.stdout)
+                    break
             except (OSError, subprocess.TimeoutExpired, ValueError):
                 continue
-    return None
+    return snap
 
 
 def warm_page_cache(shards: list[str], chunk_bytes: int = 8 << 20) -> float:

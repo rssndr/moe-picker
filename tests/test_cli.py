@@ -175,6 +175,12 @@ class TestCliFitOnly(unittest.TestCase):
             self.assertGreaterEqual(t, 0.0)
             self.assertLess(t, 5.0)
 
+
+    def test_machine_snapshot_has_loadavg(self):
+        snap = cli._machine_snapshot(hwprobe_bin="/nonexistent/hwprobe")
+        self.assertIn("loadavg", snap)
+        self.assertEqual(len(snap["loadavg"]), 3)
+
     def test_ingest_failure_returns_2(self):
         from moe_pick.gguf import ModelError
         tmp = tempfile.TemporaryDirectory()
