@@ -181,6 +181,26 @@ class TestCliFitOnly(unittest.TestCase):
         self.assertIn("loadavg", snap)
         self.assertEqual(len(snap["loadavg"]), 3)
 
+
+    def test_bw_ram_annotates_candidates(self):
+        rc, out_dir = self._run(["--bw-ram", "18", "--ceiling-seq-len", "64"])
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            records = [json.loads(line) for line in f if line.strip()]
+        header = records[0]
+        self.assertEqual(header["bench"]["bw_ram_gbs"], 18.0)
+        self.assertEqual(header["bench"]["ceiling_seq_len"], 64)
+        cands = [r for r in records if r["kind"] == "candidate"]
+        k0 = next(c for c in cands if c["ncmoe"] == 0)
+        k4 = next(c for c in cands if c["ncmoe"] == 4)
+        # k=0: no CPU experts, KV on GPU, no vram bw known → no ceiling
+        self.assertIsNone(k0["ceiling_tps"])
+        # k=4: all experts on CPU → RAM-bound ceiling from --bw-ram
+        self.assertGreater(k4["active_ram_bytes"], 0)
+        self.assertGreater(k4["ceiling_tps"], 0)
+        self.assertEqual(k4["ceiling_basis"], "ram-bandwidth")
+        self.assertEqual(k4["ceiling_binding"], "ram")
+
     def test_ingest_failure_returns_2(self):
         from moe_pick.gguf import ModelError
         tmp = tempfile.TemporaryDirectory()

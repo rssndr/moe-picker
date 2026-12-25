@@ -16,6 +16,7 @@ import time
 
 from .gguf import load_model, ModelError
 from .placement import enumerate_candidates, PlacementError
+from .ceiling import annotate_candidate
 from .bench import (Server, ClockSampler, make_order, run_candidate, BenchError,
                     BENCH_N_PREDICT)
 from .report import write_report, ReportError
@@ -151,6 +152,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-warm", action="store_true",
                    help="skip the session page-cache warm (default: read all shards once "
                         "before benchmarking to avoid cold-start bias)")
+    p.add_argument("--bw-ram", type=float, default=None, metavar="GB/S",
+                   help="effective RAM bandwidth for ceiling prediction (decimal GB/s; "
+                        "hwprobe does not report RAM bandwidth on this machine)")
+    p.add_argument("--bw-vram", type=float, default=None, metavar="GB/S",
+                   help="effective VRAM bandwidth for ceiling prediction "
+                        "(default: hwprobe GPU estimate if available)")
+    p.add_argument("--ceiling-seq-len", type=int, default=None,
+                   help="sequence length proxy for the KV-read ceiling cost "
+                        "(default: --n-predict)")
     return p
 
 
@@ -191,13 +201,32 @@ def main(argv=None) -> int:
         print(f"moe-pick: page cache warm in {warm_s:.1f}s", file=sys.stderr)
 
     engine_bin = _resolve_engine_bin(args.engine_bin)
+    machine = _machine_snapshot(args.hwprobe_bin) or {}
+
+    # Ceiling prediction (v1): needs a bandwidth source. VRAM defaults to the
+    # hwprobe primary-GPU estimate when available; RAM has no hwprobe field
+    # on this machine, so it comes from --bw-ram (or --calibrate-bandwidth).
+    bw_vram = args.bw_vram
+    bw_vram_source = "flag" if bw_vram is not None else None
+    if bw_vram is None:
+        gpus = (machine.get("hwprobe") or {}).get("gpus") or []
+        primary = next((g for g in gpus if g.get("primary")), gpus[0] if gpus else None)
+        if primary and primary.get("bandwidth_gb_s"):
+            bw_vram = primary["bandwidth_gb_s"]
+            bw_vram_source = "hwprobe"
+    ceiling_seq_len = args.ceiling_seq_len or n_predict
+    if args.bw_ram is not None or bw_vram is not None:
+        candidates = [annotate_candidate(
+            model, c, nkvo=args.nkvo, seq_len=ceiling_seq_len,
+            bw_ram_gbs=args.bw_ram, bw_vram_gbs=bw_vram) for c in candidates]
+
     run_header = {
         "kind": "run", "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "model": {"path": model["path"], "identity": model["identity"],
                   "architecture": model["architecture"]},
         "engine": {"bin": engine_bin, "commit": _engine_commit(engine_bin),
                    "version": _engine_version(engine_bin)},
-        "machine": {"hwprobe": _machine_snapshot(args.hwprobe_bin)},
+        "machine": machine,
         "objective": args.objective, "ctx": args.ctx,
         "vram_cap_mb": args.vram_cap, "nkvo": args.nkvo, "port": args.port,
         "runs": args.runs, "cooldown_s": args.cooldown,
@@ -205,7 +234,10 @@ def main(argv=None) -> int:
         "margin_mb": args.margin_mb, "limit": args.limit,
         "rounds": args.rounds, "order": args.order,
         "bench": {"n_predict": n_predict, "extra_flags": extra_flags,
-                  "page_cache_warm_s": (round(warm_s, 1) if warm_s is not None else None)},
+                  "page_cache_warm_s": (round(warm_s, 1) if warm_s is not None else None),
+                  "bw_ram_gbs": args.bw_ram, "bw_vram_gbs": bw_vram,
+                  "bw_vram_source": bw_vram_source,
+                  "ceiling_seq_len": ceiling_seq_len},
     }
     with open(results_path, "w", encoding="utf-8") as f:
         f.write(json.dumps(run_header) + "\n")

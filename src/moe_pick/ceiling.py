@@ -1,0 +1,109 @@
+"""Bandwidth ceiling model (v1) — ARCHITECTURE.md Stage 3.
+
+Predicts each candidate's decode ceiling from effective bandwidth and
+per-token active bytes, split by where the bytes live:
+
+- RAM-active: routed experts of CPU-resident layers (first `ncmoe` layers;
+  all layers under `-cmoe`), times expert_used_count, plus the KV-cache
+  read when `-nkvo` keeps KV on CPU.
+- VRAM-active: everything else touched per token — GPU-resident routed
+  experts, shared experts (always active, GPU-resident under -ncmoe per
+  the v0.1 regex finding), attention weights, the output head, and the KV
+  read when KV is on GPU.
+
+ceiling_tps = min over available bandwidth bounds of (BW / active bytes).
+Validated against the live k-sweep: implied BW_eff is 17.7–19.0 GB/s
+across k=33..39 (±4%), i.e. decode at these placements is RAM-bandwidth-
+bound on this machine.
+
+Simplifications (documented): token_embd is treated as a single-row gather
+(not counted); attention weights are counted in full every token; the KV
+read per decode token is the whole cache up to seq_len (attention re-reads
+all previous positions), so long contexts raise the ceiling cost — at
+-c 262144 q8_0 that is ~285 MB/token, comparable to expert traffic.
+"""
+
+from .placement import kv_bytes
+
+
+class CeilingError(Exception):
+    """Raised when the model data can't support byte math."""
+
+
+def per_expert_bytes(model: dict) -> float:
+    """Average bytes per routed expert (expert-group total / expert_count)."""
+    total = sum(t["n_bytes"] for t in model["tensors"] if t["group"] == "expert")
+    n = model.get("expert_count") or 0
+    if not n or not total:
+        raise CeilingError("no routed-expert tensors or expert_count — not an MoE model")
+    return total / n
+
+
+def _group_bytes(model: dict, group: str, name_prefix: str | None = None) -> int:
+    return sum(t["n_bytes"] for t in model["tensors"]
+               if t["group"] == group
+               and (name_prefix is None or t["name"].startswith(name_prefix)))
+
+
+def active_bytes(model: dict, candidate: dict, *, nkvo: bool = False,
+                 seq_len: int = 128) -> dict:
+    """Per-token bytes read during decode, split by residence.
+
+    Returns {"ram": bytes, "vram": bytes}. `candidate` is an Interface 2
+    record (uses ncmoe, kv). seq_len proxies the current sequence length
+    for the KV-cache read per token.
+    """
+    L = model["block_count"]
+    k = min(candidate.get("ncmoe", 0), L)   # k == L means -cmoe (all CPU)
+    used = model.get("expert_used_count") or 0
+    per_expert = per_expert_bytes(model)
+
+    ram_experts = k * used * per_expert
+    vram_experts = (L - k) * used * per_expert
+    shared = _group_bytes(model, "shared_expert")      # always active, GPU
+    attn = _group_bytes(model, "attn")                 # weights read every token
+    output = _group_bytes(model, "embd", "output")     # logits over vocab
+
+    # KV read per decode token = the whole cache up to the current sequence
+    # length (attention re-reads all previous positions every token).
+    kv_read = kv_bytes(model, max(seq_len, 1), candidate.get("kv", "q8_0"))
+
+    ram = ram_experts + (kv_read if nkvo else 0)
+    vram = vram_experts + shared + attn + output + (0 if nkvo else kv_read)
+    return {"ram": ram, "vram": vram}
+
+
+def ceiling_tps(active: dict, *, bw_ram_gbs: float | None = None,
+                bw_vram_gbs: float | None = None) -> dict:
+    """Ceiling t/s = min over available bandwidth bounds (BW / active bytes).
+
+    bw_*_gbs are decimal GB/s. Returns {"ceiling_tps", "basis", "binding"};
+    ceiling_tps is None when no bandwidth data is available for the
+    binding side.
+    """
+    bounds = []
+    if bw_ram_gbs and active.get("ram", 0) > 0:
+        bounds.append((bw_ram_gbs * 1e9 / active["ram"], "ram-bandwidth"))
+    if bw_vram_gbs and active.get("vram", 0) > 0:
+        bounds.append((bw_vram_gbs * 1e9 / active["vram"], "vram-bandwidth"))
+    if not bounds:
+        return {"ceiling_tps": None, "basis": "no-bandwidth-data", "binding": None}
+    tps, basis = min(bounds)
+    return {"ceiling_tps": tps, "basis": basis,
+            "binding": "ram" if basis == "ram-bandwidth" else "vram"}
+
+
+def annotate_candidate(model: dict, candidate: dict, *, nkvo: bool = False,
+                       seq_len: int = 128, bw_ram_gbs: float | None = None,
+                       bw_vram_gbs: float | None = None) -> dict:
+    """Return a copy of `candidate` with ceiling fields added."""
+    out = dict(candidate)
+    active = active_bytes(model, candidate, nkvo=nkvo, seq_len=seq_len)
+    ceil = ceiling_tps(active, bw_ram_gbs=bw_ram_gbs, bw_vram_gbs=bw_vram_gbs)
+    out["active_ram_bytes"] = round(active["ram"])
+    out["active_vram_bytes"] = round(active["vram"])
+    out["ceiling_tps"] = (round(ceil["ceiling_tps"], 2)
+                          if ceil["ceiling_tps"] is not None else None)
+    out["ceiling_basis"] = ceil["basis"]
+    out["ceiling_binding"] = ceil["binding"]
+    return out

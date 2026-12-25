@@ -14,7 +14,8 @@ module interfaces: `V0-BUILD.md`.
   [--n-predict 256] [--extra-flags "-fa on -b 4096"] \
   [--objective decode|balanced|prefill|load] \
   [--prefill-file ~/projects/bench/engine-comparison/prefill.txt] \
-  [--limit N] [--fit-only] [--no-warm] [--out-dir DIR] [--margin-mb 512]
+  [--limit N] [--fit-only] [--no-warm] [--out-dir DIR] [--margin-mb 512] \
+  [--bw-ram 18] [--bw-vram 300] [--ceiling-seq-len 128]
 ```
 
 Outputs (in `--out-dir`, default `run-<timestamp>`): `results.jsonl`
@@ -35,6 +36,14 @@ To reproduce real-world usage numbers, match your usual flags via
 `--extra-flags`. **Always benchmark the binary you actually run** — a
 Debug build with SIMD disabled measured 4× slower than the release build
 on identical flags (found the hard way).
+
+**Ceiling (v1, partial):** with `--bw-ram`/`--bw-vram`, every candidate
+gets a predicted decode ceiling (`ceiling_tps`, binding side); the report
+shows a `vs ceiling` column and a verdict — ≥90% of ceiling means
+bandwidth-bound ("stop tuning flags; levers: smaller quant, more VRAM,
+lower ncmoe"). Validated on this machine: implied BW_eff is 17.7–19.0 GB/s
+across the k-curve, so `--bw-ram 18` is a good default here. Still pending:
+`--calibrate-bandwidth` (active probe) and opt-in `--prune-by-ceiling`.
 
 **Session warm:** before benchmarking, the picker reads every model shard
 once (`bench.page_cache_warm_s` in the header) so measured runs don't

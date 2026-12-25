@@ -214,6 +214,17 @@ def _fmt_num(value):
     return "—" if value is None else f"{value:g}"
 
 
+def _ceiling_cell(candidate, stats):
+    """Measured decode t/s as % of the predicted ceiling, with binding side."""
+    ceil = candidate.get("ceiling_tps")
+    meas = stats.get("decode_tps")
+    if not ceil or meas is None:
+        return "—"
+    pct = 100.0 * meas / ceil
+    binding = candidate.get("ceiling_binding") or "?"
+    return f"{pct:.0f}% ({binding})"
+
+
 def _prefill_cell(s):
     """Prefill t/s column: the probe value when present, else the run-record
     median — each labelled with its source."""
@@ -307,11 +318,12 @@ def write_report(results_path: str, out_md: str, objective: str) -> list[int]:
              'long-prompt probe when present (labelled), else the run-record median.')
     L.append("")
     if front:
-        L.append("| id | flags | decode t/s | ttft ms | prefill t/s | vram peak MB | load s | throttle |")
-        L.append("|---|---|---|---|---|---|---|---|")
+        L.append("| id | flags | decode t/s | vs ceiling | ttft ms | prefill t/s | vram peak MB | load s | throttle |")
+        L.append("|---|---|---|---|---|---|---|---|---|")
         for cid in front:
             cand, s = candidates[cid], stats[cid]
             L.append(f"| {cid} | {_flags_cell(cand)} | {_fmt_num(s['decode_tps'])}"
+                     f" | {_ceiling_cell(cand, s)}"
                      f" | {_fmt_num(s['ttft_ms'])} | {_prefill_cell(s)}"
                      f" | {_fmt_num(s['vram_peak_mb'])} | {_fmt_num(s['load_s'])}"
                      f" | {'yes' if s['throttle'] else 'no'} |")
@@ -354,6 +366,34 @@ def write_report(results_path: str, out_md: str, objective: str) -> list[int]:
             L.append("")
     else:
         L.append("No Pareto front — no command recommended.")
+    L.append("")
+
+    # Ceiling verdict (v1): is the recommended config at its bandwidth wall?
+    L += ["## Ceiling verdict", ""]
+    if front:
+        rec_id = min(front, key=lambda cid: (_recommendation_key(stats[cid], metrics, objective), cid))
+        rec = candidates[rec_id]
+        ceil = rec.get("ceiling_tps")
+        meas = stats[rec_id].get("decode_tps")
+        if ceil and meas:
+            pct = 100.0 * meas / ceil
+            basis = rec.get("ceiling_basis") or "bandwidth"
+            if pct > 100:
+                L.append(f"Candidate {rec_id} measured **{pct:.0f}% of its predicted {basis} "
+                         f"ceiling** — above the bound, so the bandwidth estimate is too low. "
+                         f"Recalibrate (`--calibrate-bandwidth`) or raise `--bw-ram`/`--bw-vram`.")
+            elif pct >= 90:
+                L.append(f"⚠ Candidate {rec_id} is at **{pct:.0f}% of its {basis} ceiling** — "
+                         f"bandwidth-bound. Stop tuning flags; the remaining levers are a "
+                         f"smaller quant, more VRAM, or a lower ncmoe if it fits.")
+            else:
+                L.append(f"Candidate {rec_id} is at {pct:.0f}% of its {basis} ceiling — "
+                         f"headroom remains; flag tuning may still help.")
+        else:
+            L.append("No ceiling data for the recommended candidate — pass `--bw-ram`/`--bw-vram` "
+                     "(hwprobe reports no RAM bandwidth on this machine) or `--calibrate-bandwidth`.")
+    else:
+        L.append("No Pareto front — no ceiling verdict.")
     L.append("")
 
     try:

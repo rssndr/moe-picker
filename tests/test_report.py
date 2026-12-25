@@ -505,8 +505,8 @@ class TestWriteReport(ReportTestCase):
         self.assertIn("## Pareto front", text)
         self.assertIn("| 1 |", text)
         self.assertIn("| 2 |", text)
-        self.assertIn("| 29 | 820 | 380 (probe) | 7405 | 41.2 | no |", text)
-        self.assertIn("| 25 | 705 | 445 (run median) | 6050 | 35 | yes |", text)
+        self.assertIn("| 29 | — | 820 | 380 (probe) | 7405 | 41.2 | no |", text)
+        self.assertIn("| 25 | — | 705 | 445 (run median) | 6050 | 35 | yes |", text)
 
         # dominated / excluded candidates with reasons
         self.assertIn("## Dominated / excluded", text)
@@ -540,7 +540,7 @@ class TestWriteReport(ReportTestCase):
         row6 = next(l for l in text.splitlines() if l.startswith("| 6 |"))
         self.assertIn("dominated by id 1", row6)
         # prefill column shows the probe value for the front candidate
-        self.assertIn("| 29 | 820 | 380 (probe) | 7405 | 41.2 | no |", text)
+        self.assertIn("| 29 | — | 820 | 380 (probe) | 7405 | 41.2 | no |", text)
         self.assertIn("- Port: 8282", text)
 
     def test_balanced_objective_not_labelled_guess(self):

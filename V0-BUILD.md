@@ -74,6 +74,16 @@ Revision history:
   scale (q8_0 = 34 B / 32 elems, q4_0 = 18 B / 32 elems), not rounded
   bytes/elem.
 
+- r7 (v1 ceiling, part 1): new `ceiling.py` (active bytes split RAM/VRAM,
+  ceiling = min bandwidth bound; KV read per token = whole cache at
+  seq_len — fixed after tests caught a per-token-storage bug); cli flags
+  `--bw-ram`/`--bw-vram`/`--ceiling-seq-len`, candidates gain
+  `ceiling_tps`/`ceiling_basis`/`ceiling_binding`/`active_*_bytes`; report
+  gains a `vs ceiling` column and a `## Ceiling verdict` section
+  (>=90% → "stop tuning" verdict; >100% → estimate too low). Still pending
+  for full v1: `--calibrate-bandwidth` active probe and opt-in
+  `--prune-by-ceiling`.
+
 ## Repo layout & file ownership
 
 ```
