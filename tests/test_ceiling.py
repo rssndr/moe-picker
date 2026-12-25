@@ -3,7 +3,7 @@
 import unittest
 
 from moe_pick.ceiling import (CeilingError, active_bytes, annotate_candidate,
-                              ceiling_tps, per_expert_bytes)
+                              ceiling_tps, per_expert_bytes, should_prune)
 
 
 def _model():
@@ -108,6 +108,38 @@ class TestAnnotate(unittest.TestCase):
         # original candidate untouched
         self.assertNotIn("ceiling_tps", _cand(1))
 
+
+
+
+class TestShouldPrune(unittest.TestCase):
+    """Opt-in adaptive pruning gate (v1)."""
+
+    def test_not_yet_measured_never_pruned(self):
+        self.assertFalse(should_prune({"ceiling_tps": 10.0}, best_measured_tps=30.0,
+                                     margin=0.15, already_measured=False))
+
+    def test_no_ceiling_data_never_pruned(self):
+        self.assertFalse(should_prune({"ceiling_tps": None}, best_measured_tps=30.0,
+                                     margin=0.15, already_measured=True))
+        self.assertFalse(should_prune({}, best_measured_tps=30.0,
+                                     margin=0.15, already_measured=True))
+
+    def test_no_best_measured_never_pruned(self):
+        self.assertFalse(should_prune({"ceiling_tps": 10.0}, best_measured_tps=None,
+                                     margin=0.15, already_measured=True))
+
+    def test_ceiling_below_threshold_pruned(self):
+        # 25.0 < 30.0 * (1 - 0.15) = 25.5
+        self.assertTrue(should_prune({"ceiling_tps": 25.0}, best_measured_tps=30.0,
+                                     margin=0.15, already_measured=True))
+
+    def test_ceiling_above_threshold_kept(self):
+        self.assertFalse(should_prune({"ceiling_tps": 26.0}, best_measured_tps=30.0,
+                                     margin=0.15, already_measured=True))
+
+    def test_ceiling_exactly_at_threshold_kept(self):
+        self.assertFalse(should_prune({"ceiling_tps": 25.5}, best_measured_tps=30.0,
+                                     margin=0.15, already_measured=True))
 
 if __name__ == "__main__":
     unittest.main()

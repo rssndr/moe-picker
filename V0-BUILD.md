@@ -83,6 +83,21 @@ Revision history:
   (>=90% → "stop tuning" verdict; >100% → estimate too low). Still pending
   for full v1: `--calibrate-bandwidth` active probe and opt-in
   `--prune-by-ceiling`.
+- r7.1 (v1 ceiling, part 2): `--calibrate-bandwidth` active probe —
+  one extra server load with experts on CPU (`-ngl 99 -cmoe`, the
+  weight-streaming regime; an all-CPU `-ngl 0` probe was tried and
+  rejected: CPU compute becomes the bottleneck, 7.4 vs 18 GB/s implied),
+  decode t/s × active RAM bytes = effective BW; recorded in
+  `bench.calibration`, overrides `--bw-ram`. Live-validated: 20.1 GB/s,
+  consistent with the 17.7–19.0 GB/s curve-implied range.
+- r8 (v1 ceiling, part 3): opt-in `--prune-by-ceiling` (+ `--prune-margin`,
+  default 0.15) — during rounds ≥ 2 the cli skips remaining visits of
+  already-measured candidates whose `ceiling_tps` < best measured decode
+  t/s × (1 − margin); emits `phase="pruned"` measure records (Interface 3);
+  report gains a distinct exclusion reason ("pruned by ceiling before any
+  successful run") and a footnote listing pruned candidates (medians over
+  fewer rounds). Candidates without ceiling data are never pruned;
+  `ceiling.should_prune` is the pure gate, unit-tested.
 
 ## Repo layout & file ownership
 
@@ -206,6 +221,13 @@ Measure record:
   (server `prompt_per_second`) and `ttft_ms`. This is the spec's ~15k-token
   prefill measurement; the short-prompt `prefill_tps` on `run` records is
   NOT a substitute.
+- `phase "pruned"` (r8, opt-in `--prune-by-ceiling`): emitted by the cli
+  when a planned visit is skipped because the candidate was already
+  measured and its `ceiling_tps` < best measured decode t/s ×
+  (1 − `prune_margin`). Carries `ceiling_tps`, `best_measured_tps`,
+  `prune_margin`, and a human-readable `note`; `error` stays null (a prune
+  is not a failure). Candidates with no ceiling data are never pruned, and
+  every candidate gets at least one full battery before any pruning.
 - `order` = position in the executed plan (interleaving evidence); the cli
   fills it from the `make_order` plan.
 - Nulls allowed when a metric couldn't be sampled; `error` set on failed runs.

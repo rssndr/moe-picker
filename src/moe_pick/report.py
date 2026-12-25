@@ -99,12 +99,16 @@ def _candidate_stats(cid, measures):
              if m.get("candidate_id") == cid and m.get("phase") == "load" and not m.get("error")]
     probes = [m for m in measures
               if m.get("candidate_id") == cid and m.get("phase") == "prefill" and not m.get("error")]
+    pruned = [m for m in measures
+              if m.get("candidate_id") == cid and m.get("phase") == "pruned"]
     stats = {name: _median([m.get(name) for m in runs]) for name in MEDIAN_METRICS}
     stats["load_s"] = loads[0].get("load_s") if loads else None
     stats["n_probes"] = len(probes)
     stats["probe_prefill_tps"] = _median([m.get("prefill_tps") for m in probes])
     stats["throttle"] = any(m.get("throttle") for m in runs)
     stats["n_runs"] = len(runs)
+    stats["n_pruned"] = len(pruned)
+    stats["prune_note"] = pruned[0].get("note") if pruned else None
     return stats
 
 
@@ -255,6 +259,8 @@ def _exclusion_reason(cid, candidates, stats, vectors, eligible, metrics, object
     if not cand.get("fits"):
         return "pruned infeasible (fits=false)"
     if s["n_runs"] == 0:
+        if s["n_pruned"]:
+            return "pruned by ceiling before any successful run"
         return "no successful runs"
     if objective == "prefill" and s["n_probes"] == 0:
         return "no prefill probe"
@@ -347,6 +353,15 @@ def write_report(results_path: str, out_md: str, objective: str) -> list[int]:
     else:
         L.append("None — every candidate is on the Pareto front.")
     L.append("")
+
+    pruned_ids = [cid for cid in sorted(candidates) if stats[cid]["n_pruned"]]
+    if pruned_ids:
+        note = next((stats[cid]["prune_note"] for cid in pruned_ids
+                     if stats[cid]["prune_note"]), None)
+        L.append(f"Candidates pruned by ceiling (remaining visits skipped; medians over "
+                 f"fewer rounds): {', '.join(str(c) for c in pruned_ids)}"
+                 + (f" — e.g. \"{note}\"." if note else "."))
+        L.append("")
 
     L += ["## Recommended command", ""]
     if front:

@@ -272,10 +272,12 @@ ceiling pruning off (opt-in, v1), nkvo off (KV on GPU).
 - **v1** — bandwidth ceiling model + weight-streaming calibration test +
   bandwidth-bound verdicts + **opt-in** candidate pruning by ceiling
   (`--prune-by-ceiling`) + llama-bench cross-check of server telemetry.
-  **Partially delivered (r7):** ceiling prediction + `vs ceiling` column +
-  verdict section + `--bw-ram`/`--bw-vram`/`--ceiling-seq-len`; validated
-  against the live k-curve (implied BW_eff 17.7–19.0 GB/s, ±4%). Pending:
-  `--calibrate-bandwidth` active probe, `--prune-by-ceiling`, llama-bench
+  **Delivered (r7–r8):** ceiling prediction + `vs ceiling` column +
+  verdict section + `--bw-ram`/`--bw-vram`/`--ceiling-seq-len`;
+  `--calibrate-bandwidth` active probe (experts-on-CPU regime; live
+  20.1 GB/s vs 17.7–19.0 curve-implied); `--prune-by-ceiling` with
+  `phase="pruned"` records and report footnote. Validated against the
+  live k-curve (implied BW_eff 17.7–19.0 GB/s, ±4%). Pending: llama-bench
   cross-check.
 - **v2** — spec-decode interaction (draft placement: -cmoed/-ncmoed, MTP
   `next_predict_count` aware).

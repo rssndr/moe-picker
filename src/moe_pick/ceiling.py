@@ -127,3 +127,21 @@ def annotate_candidate(model: dict, candidate: dict, *, nkvo: bool = False,
     out["ceiling_basis"] = ceil["basis"]
     out["ceiling_binding"] = ceil["binding"]
     return out
+
+
+def should_prune(candidate: dict, *, best_measured_tps: float | None,
+                 margin: float, already_measured: bool) -> bool:
+    """True when a candidate's remaining battery visits can be skipped.
+
+    Opt-in adaptive pruning (v1): a candidate is prunable only when it has
+    already been measured at least once (every candidate gets a first full
+    battery), its predicted ceiling is known, and even running at 100% of
+    that ceiling it would stay more than `margin` (fraction, e.g. 0.15)
+    below the best measured decode t/s so far. Candidates without ceiling
+    data are never pruned — the model must not silently drop what it
+    cannot bound.
+    """
+    ceil = candidate.get("ceiling_tps")
+    if not already_measured or ceil is None or best_measured_tps is None:
+        return False
+    return ceil < best_measured_tps * (1.0 - margin)

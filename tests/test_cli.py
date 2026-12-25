@@ -262,5 +262,75 @@ class TestCliFitOnly(unittest.TestCase):
         self.assertEqual(rc, 2)
 
 
+
+    def _prune_argv(self, tmp, *extra):
+        return ["--model", "/fake/model.gguf", "--vram-cap", "100000",
+                "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
+                "--out-dir", tmp.name, "--rounds", "2", "--runs", "1",
+                "--cooldown", "0", "--n-predict", "256",
+                "--ceiling-seq-len", "256", "--bw-ram", "0.2",
+                "--no-warm"] + list(extra)
+
+    def _fake_run(self, server, cand, **kwargs):
+        tps = {0: 35.0, 1: 33.0, 2: 31.0, 3: 29.0, 4: 27.0}[cand["ncmoe"]]
+        return [{"kind": "measure", "candidate_id": cand["id"], "order": None,
+                 "phase": "run", "run": 1, "ttft_ms": 400.0, "decode_tps": tps,
+                 "prefill_tps": 80.0, "load_s": None, "vram_peak_mb": 100,
+                 "clock_avg_mhz": 1000.0, "throttle": False, "error": None}]
+
+    def _run_bench(self, argv):
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "Server"), \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "run_candidate",
+                               side_effect=self._fake_run) as mock_run:
+            rc = cli.main(argv)
+        return rc, mock_run
+
+    def test_prune_by_ceiling_end_to_end(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        rc, mock_run = self._run_bench(
+            self._prune_argv(tmp, "--prune-by-ceiling", "--prune-margin", "0.15"))
+        self.assertEqual(rc, 0)
+        with open(os.path.join(tmp.name, "results.jsonl")) as f:
+            records = [json.loads(l) for l in f if l.strip()]
+        cands = {r["id"]: r for r in records if r["kind"] == "candidate"}
+        self.assertEqual(len(cands), 5)  # k = 0..4
+        pruned = [r for r in records if r.get("phase") == "pruned"]
+        # best measured = 35.0 (k=0); threshold = 35 * 0.85 = 29.75
+        expected = {cid for cid, c in cands.items()
+                    if c["ceiling_tps"] is not None and c["ceiling_tps"] < 35.0 * 0.85}
+        self.assertTrue(expected, "fixture must actually exercise pruning")
+        self.assertEqual({r["candidate_id"] for r in pruned}, expected)
+        # 5 candidates x 2 rounds = 10 planned visits; pruned ones skipped
+        self.assertEqual(mock_run.call_count, 10 - len(expected))
+        for r in pruned:
+            self.assertEqual(r["best_measured_tps"], 35.0)
+            self.assertEqual(r["prune_margin"], 0.15)
+            self.assertIsNone(r["error"])
+            self.assertIsNotNone(r["order"])
+            self.assertIn("ceiling", r["note"])
+        header = records[0]
+        self.assertTrue(header["bench"]["prune_by_ceiling"])
+        self.assertEqual(header["bench"]["prune_margin"], 0.15)
+        with open(os.path.join(tmp.name, "report.md")) as f:
+            self.assertIn("Candidates pruned by ceiling", f.read())
+
+    def test_no_prune_flag_runs_all_visits(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        rc, mock_run = self._run_bench(self._prune_argv(tmp))
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_run.call_count, 10)
+        with open(os.path.join(tmp.name, "results.jsonl")) as f:
+            records = [json.loads(l) for l in f if l.strip()]
+        self.assertFalse(any(r.get("phase") == "pruned" for r in records))
+        self.assertFalse(records[0]["bench"]["prune_by_ceiling"])
+
 if __name__ == "__main__":
     unittest.main()

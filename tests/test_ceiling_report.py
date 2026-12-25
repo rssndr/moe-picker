@@ -87,5 +87,42 @@ class TestCeilingReport(unittest.TestCase):
         self.assertIn("No ceiling data", text)
 
 
+
+    def test_pruned_before_any_run_exclusion_reason_and_footnote(self):
+        c1, m1 = _cand(1, ceiling=40.0, decode_runs=(30, 30))
+        c2 = {"id": 2, "ncmoe": 39, "ub": 2048, "kv": "q8_0", "fits": True,
+              "flags": ["-ngl", "99", "-ncmoe", "39", "-ub", "2048"],
+              "ceiling_tps": 20.0, "ceiling_basis": "ram-bandwidth",
+              "ceiling_binding": "ram", "active_ram_bytes": 900_000_000}
+        m2 = [{"kind": "measure", "candidate_id": 2, "order": 5, "phase": "pruned",
+               "run": None, "ceiling_tps": 20.0, "best_measured_tps": 30.0,
+               "prune_margin": 0.15, "error": None,
+               "note": "ceiling 20.0 t/s < best measured 30.0 t/s x (1 - 0.15)"}]
+        front, text = self._report([c1, c2], m1 + m2)
+        self.assertEqual(front, [1])
+        self.assertIn("pruned by ceiling before any successful run", text)
+        self.assertIn("Candidates pruned by ceiling", text)
+        self.assertIn("ceiling 20.0 t/s < best measured 30.0 t/s", text)
+
+    def test_pruned_after_successful_runs_still_evaluated(self):
+        """A candidate pruned in a later round keeps its earlier medians and is
+        dominated/excluded on the numbers, not on the prune itself."""
+        c1, m1 = _cand(1, ceiling=40.0, decode_runs=(30, 30))
+        c2, m2 = _cand(2, ceiling=20.0, decode_runs=(25,))
+        m2.append({"kind": "measure", "candidate_id": 2, "order": 6, "phase": "pruned",
+                   "run": None, "ceiling_tps": 20.0, "best_measured_tps": 30.0,
+                   "prune_margin": 0.15, "error": None,
+                   "note": "ceiling 20.0 t/s < best measured 30.0 t/s x (1 - 0.15)"})
+        front, text = self._report([c1, c2], m1 + m2)
+        self.assertEqual(front, [1])
+        self.assertIn("dominated by id 1", text)
+        self.assertNotIn("pruned by ceiling before any successful run", text)
+        self.assertIn("Candidates pruned by ceiling", text)
+
+    def test_no_pruned_records_no_footnote(self):
+        c1, m1 = _cand(1, ceiling=40.0)
+        _, text = self._report([c1], m1)
+        self.assertNotIn("Candidates pruned by ceiling", text)
+
 if __name__ == "__main__":
     unittest.main()

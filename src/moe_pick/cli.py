@@ -10,13 +10,14 @@ import json
 import os
 import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import time
 
 from .gguf import load_model, ModelError
 from .placement import enumerate_candidates, PlacementError
-from .ceiling import annotate_candidate, active_bytes
+from .ceiling import annotate_candidate, active_bytes, should_prune
 from .bench import (Server, ClockSampler, make_order, run_candidate, BenchError,
                     BENCH_N_PREDICT, BENCH_PROMPT, parse_timings)
 from .report import write_report, ReportError
@@ -198,6 +199,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--calibrate-bandwidth", action="store_true",
                    help="measure effective RAM bandwidth with an all-CPU decode probe "
                         "before benchmarking (one extra server load); overrides --bw-ram")
+    p.add_argument("--prune-by-ceiling", action="store_true",
+                   help="adaptive pruning: skip remaining visits of already-measured "
+                        "candidates whose predicted ceiling is more than --prune-margin "
+                        "below the best measured decode t/s (requires --bw-ram/--bw-vram "
+                        "or --calibrate-bandwidth; candidates without ceiling data are "
+                        "never pruned)")
+    p.add_argument("--prune-margin", type=float, default=0.15, metavar="FRAC",
+                   help="fraction below best measured t/s that a ceiling must fall "
+                        "under to trigger --prune-by-ceiling (default: 0.15)")
     return p
 
 
@@ -295,7 +305,9 @@ def main(argv=None) -> int:
                   "bw_ram_gbs": bw_ram, "bw_ram_source": bw_ram_source,
                   "bw_vram_gbs": bw_vram, "bw_vram_source": bw_vram_source,
                   "ceiling_seq_len": ceiling_seq_len,
-                  "calibration": calibration},
+                  "calibration": calibration,
+                  "prune_by_ceiling": args.prune_by_ceiling,
+                  "prune_margin": args.prune_margin},
     }
     with open(results_path, "w", encoding="utf-8") as f:
         f.write(json.dumps(run_header) + "\n")
@@ -320,9 +332,32 @@ def main(argv=None) -> int:
         by_id = {c["id"]: c for c in candidates}
         plan = make_order([c["id"] for c in feasible], strategy=args.order,
                           rounds=args.rounds)
+        decode_samples = {}  # cid -> [decode_tps of successful run records]
+
+        def best_measured_tps():
+            meds = [statistics.median(v) for v in decode_samples.values() if v]
+            return max(meds) if meds else None
+
         with open(results_path, "a", encoding="utf-8") as f:
             for order, cid in enumerate(plan):
                 cand = dict(by_id[cid])
+                if args.prune_by_ceiling and should_prune(
+                        cand, best_measured_tps=best_measured_tps(),
+                        margin=args.prune_margin,
+                        already_measured=bool(decode_samples.get(cid))):
+                    best = best_measured_tps()
+                    rec = {"kind": "measure", "candidate_id": cid, "order": order,
+                           "phase": "pruned", "run": None,
+                           "ceiling_tps": cand.get("ceiling_tps"),
+                           "best_measured_tps": best,
+                           "prune_margin": args.prune_margin, "error": None,
+                           "note": (f"ceiling {cand['ceiling_tps']:.1f} t/s < best measured "
+                                    f"{best:.1f} t/s x (1 - {args.prune_margin})")}
+                    f.write(json.dumps(rec) + "\n")
+                    f.flush()
+                    print(f"moe-pick: visit {order + 1}/{len(plan)} (candidate {cid}) "
+                          f"pruned by ceiling ({rec['note']})", file=sys.stderr)
+                    continue
                 cand["n_predict"] = n_predict
                 cand["log_path"] = os.path.join(
                     logs_dir, f"candidate-{cid}-visit-{order}.log")
@@ -337,6 +372,9 @@ def main(argv=None) -> int:
                 for rec in records:
                     rec["order"] = order
                     f.write(json.dumps(rec) + "\n")
+                    if (rec.get("phase") == "run" and not rec.get("error")
+                            and rec.get("decode_tps") is not None):
+                        decode_samples.setdefault(cid, []).append(rec["decode_tps"])
                 f.flush()
                 print(f"moe-pick: visit {order + 1}/{len(plan)} "
                       f"(candidate {cid}) done", file=sys.stderr)
