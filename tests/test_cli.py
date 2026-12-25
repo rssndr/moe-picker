@@ -201,6 +201,53 @@ class TestCliFitOnly(unittest.TestCase):
         self.assertEqual(k4["ceiling_basis"], "ram-bandwidth")
         self.assertEqual(k4["ceiling_binding"], "ram")
 
+
+    def test_calibrate_bandwidth_probe(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "100000",
+                "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
+                "--out-dir", tmp.name, "--limit", "1", "--rounds", "1",
+                "--runs", "1", "--cooldown", "0", "--calibrate-bandwidth"]
+        probe_resp = {"timings": {"prompt_per_second": 100.0,
+                                  "predicted_per_second": 5.0,
+                                  "predicted_ms": 1000.0, "prompt_ms": 10.0}}
+        record = {"kind": "measure", "candidate_id": 1, "order": None,
+                  "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
+                  "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
+                  "clock_avg_mhz": 1000.0, "throttle": False, "error": None}
+        mock_server = mock.Mock()
+        mock_server.start.return_value = 1.0
+        mock_server.complete.side_effect = [probe_resp, probe_resp]  # warmup + measure
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "warm_page_cache", return_value=1.0), \
+             mock.patch.object(cli, "Server", return_value=mock_server), \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "run_candidate", return_value=[dict(record)]):
+            rc = cli.main(argv)
+        self.assertEqual(rc, 0)
+        # probe used the all-CPU config
+        probe_flags = mock_server.start.call_args_list[0][0][0]
+        self.assertIn("-cmoe", probe_flags)
+        self.assertIn("-nkvo", probe_flags)
+        self.assertIn("-ngl", probe_flags)
+        with open(os.path.join(tmp.name, "results.jsonl")) as f:
+            records = [json.loads(line) for line in f if line.strip()]
+        header = records[0]
+        cal = header["bench"]["calibration"]
+        self.assertEqual(cal["decode_tps"], 5.0)
+        self.assertEqual(header["bench"]["bw_ram_source"], "calibration")
+        self.assertAlmostEqual(header["bench"]["bw_ram_gbs"],
+                               cal["active_ram_bytes"] * 5.0 / 1e9, places=6)
+        cands = [r for r in records if r["kind"] == "candidate"]
+        k4 = next(c for c in cands if c["ncmoe"] == 4)
+        self.assertIsNotNone(k4["ceiling_tps"])
+        self.assertEqual(k4["ceiling_basis"], "ram-bandwidth")
+
     def test_ingest_failure_returns_2(self):
         from moe_pick.gguf import ModelError
         tmp = tempfile.TemporaryDirectory()

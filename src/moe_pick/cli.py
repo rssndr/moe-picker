@@ -16,9 +16,9 @@ import time
 
 from .gguf import load_model, ModelError
 from .placement import enumerate_candidates, PlacementError
-from .ceiling import annotate_candidate
+from .ceiling import annotate_candidate, active_bytes
 from .bench import (Server, ClockSampler, make_order, run_candidate, BenchError,
-                    BENCH_N_PREDICT)
+                    BENCH_N_PREDICT, BENCH_PROMPT, parse_timings)
 from .report import write_report, ReportError
 
 OBJECTIVES = ("decode", "balanced", "prefill", "load")
@@ -108,6 +108,37 @@ def warm_page_cache(shards: list[str], chunk_bytes: int = 8 << 20) -> float:
     return time.monotonic() - t0
 
 
+def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[str],
+                     kv_type: str, n_predict: int, log_path: str) -> tuple[float, dict]:
+    """Active probe: measure effective RAM bandwidth with an all-CPU decode.
+
+    Config: -ngl 0 -cmoe -nkvo → every active byte (experts, shared, attn,
+    output, KV read) comes from RAM, so RAM is guaranteed to be the binding
+    constraint and BW_eff = active_ram_bytes × measured t/s. One extra server
+    load; warmup request discarded. Returns (bw_gbs, info dict).
+    """
+    L = model["block_count"]
+    probe_flags = ["-ngl", "0", "-cmoe", "-nkvo"]
+    server = Server(engine_bin, model["path"], port=port, base_flags=base_flags)
+    try:
+        load_s = server.start(probe_flags, log_path)
+        server.complete(BENCH_PROMPT, n_predict=min(32, n_predict))  # warmup, discarded
+        resp = server.complete(BENCH_PROMPT, n_predict=n_predict)
+        t = parse_timings(resp)
+        tps = t["decode_tps"]
+        if not tps:
+            raise BenchError("calibration probe produced no decode t/s")
+        cand = {"ncmoe": L, "kv": kv_type}   # -cmoe: all layers' experts on CPU
+        active = active_bytes(model, cand, nkvo=True, seq_len=n_predict)
+        bw = active["ram"] * tps / 1e9
+        info = {"config": "all-cpu (-ngl 0 -cmoe -nkvo)", "load_s": round(load_s, 1),
+                "decode_tps": round(tps, 2), "n_predict": n_predict,
+                "active_ram_bytes": round(active["ram"]), "bw_ram_gbs": round(bw, 2)}
+        return bw, info
+    finally:
+        server.stop()
+
+
 def _error_record(cid: int, order: int, msg: str) -> dict:
     return {"kind": "measure", "candidate_id": cid, "order": order,
             "phase": "load", "run": 0, "ttft_ms": None, "decode_tps": None,
@@ -161,6 +192,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ceiling-seq-len", type=int, default=None,
                    help="sequence length proxy for the KV-read ceiling cost "
                         "(default: --n-predict)")
+    p.add_argument("--calibrate-bandwidth", action="store_true",
+                   help="measure effective RAM bandwidth with an all-CPU decode probe "
+                        "before benchmarking (one extra server load); overrides --bw-ram")
     return p
 
 
@@ -203,9 +237,29 @@ def main(argv=None) -> int:
     engine_bin = _resolve_engine_bin(args.engine_bin)
     machine = _machine_snapshot(args.hwprobe_bin) or {}
 
+    # RAM bandwidth source: calibration probe > explicit flag > none.
+    bw_ram = args.bw_ram
+    bw_ram_source = "flag" if bw_ram is not None else None
+    calibration = None
+    if args.calibrate_bandwidth:
+        if args.fit_only or not any(c["fits"] for c in candidates):
+            print("moe-pick: --calibrate-bandwidth skipped (fit-only or nothing fits)",
+                  file=sys.stderr)
+        else:
+            print("moe-pick: calibrating RAM bandwidth (all-CPU probe)...",
+                  file=sys.stderr)
+            bw_ram, calibration = calibrate_bw_ram(
+                engine_bin, model, args.port,
+                ["-c", str(args.ctx), "-np", "1"] + extra_flags,
+                kv_grid[0], n_predict,
+                os.path.join(logs_dir, "calibration.log"))
+            bw_ram_source = "calibration"
+            print(f"moe-pick: calibrated BW_ram = {bw_ram:.1f} GB/s "
+                  f"(probe {calibration['decode_tps']} t/s)", file=sys.stderr)
+
     # Ceiling prediction (v1): needs a bandwidth source. VRAM defaults to the
-    # hwprobe primary-GPU estimate when available; RAM has no hwprobe field
-    # on this machine, so it comes from --bw-ram (or --calibrate-bandwidth).
+    # hwprobe primary-GPU estimate when available; RAM comes from the
+    # calibration probe or --bw-ram (hwprobe reports no RAM bandwidth here).
     bw_vram = args.bw_vram
     bw_vram_source = "flag" if bw_vram is not None else None
     if bw_vram is None:
@@ -215,10 +269,10 @@ def main(argv=None) -> int:
             bw_vram = primary["bandwidth_gb_s"]
             bw_vram_source = "hwprobe"
     ceiling_seq_len = args.ceiling_seq_len or n_predict
-    if args.bw_ram is not None or bw_vram is not None:
+    if bw_ram is not None or bw_vram is not None:
         candidates = [annotate_candidate(
             model, c, nkvo=args.nkvo, seq_len=ceiling_seq_len,
-            bw_ram_gbs=args.bw_ram, bw_vram_gbs=bw_vram) for c in candidates]
+            bw_ram_gbs=bw_ram, bw_vram_gbs=bw_vram) for c in candidates]
 
     run_header = {
         "kind": "run", "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -235,9 +289,10 @@ def main(argv=None) -> int:
         "rounds": args.rounds, "order": args.order,
         "bench": {"n_predict": n_predict, "extra_flags": extra_flags,
                   "page_cache_warm_s": (round(warm_s, 1) if warm_s is not None else None),
-                  "bw_ram_gbs": args.bw_ram, "bw_vram_gbs": bw_vram,
-                  "bw_vram_source": bw_vram_source,
-                  "ceiling_seq_len": ceiling_seq_len},
+                  "bw_ram_gbs": bw_ram, "bw_ram_source": bw_ram_source,
+                  "bw_vram_gbs": bw_vram, "bw_vram_source": bw_vram_source,
+                  "ceiling_seq_len": ceiling_seq_len,
+                  "calibration": calibration},
     }
     with open(results_path, "w", encoding="utf-8") as f:
         f.write(json.dumps(run_header) + "\n")
