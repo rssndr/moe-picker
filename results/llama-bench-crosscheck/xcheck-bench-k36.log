@@ -1,0 +1,8 @@
+| model                          |       size |     params | backend    | ngl |  n_cpu_moe | threads | n_ubatch | type_k | type_v |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ---------: | ------: | -------: | -----: | -----: | --------------: | -------------------: |
+| qwen35moe 35B.A3B Q4_K - Medium |  20.81 GiB |    34.66 B | CUDA       |  99 |         36 |      12 |     2048 |   q8_0 |   q8_0 |            pp39 |         62.48 ± 0.75 |
+| qwen35moe 35B.A3B Q4_K - Medium |  20.81 GiB |    34.66 B | CUDA       |  99 |         36 |      12 |     2048 |   q8_0 |   q8_0 |           tg256 |         36.74 ± 0.87 |
+
+build: 5d3321c (10015)
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 7839 MiB):
+  Device 0: NVIDIA GeForce RTX 3070 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 7839 MiB

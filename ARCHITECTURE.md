@@ -277,8 +277,9 @@ ceiling pruning off (opt-in, v1), nkvo off (KV on GPU).
   `--calibrate-bandwidth` active probe (experts-on-CPU regime; live
   20.1 GB/s vs 17.7–19.0 curve-implied); `--prune-by-ceiling` with
   `phase="pruned"` records and report footnote. Validated against the
-  live k-curve (implied BW_eff 17.7–19.0 GB/s, ±4%). Pending: llama-bench
-  cross-check.
+  live k-curve (implied BW_eff 17.7–19.0 GB/s, ±4%) and cross-checked
+  against llama-bench tg (server telemetry within ~6%, see NOTES.md
+  validation log). **v1 complete.**
 - **v2** — spec-decode interaction (draft placement: -cmoed/-ncmoed, MTP
   `next_predict_count` aware).
 - **v3** — llmp-driven objective: real context distribution → ctx target;

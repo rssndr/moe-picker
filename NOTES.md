@@ -105,3 +105,24 @@ is the *active probing* side of the bench collection. Planned hand-offs
 The picker consumes llmp data if present; it must work without it — v0–v2
 run on a default objective (decode-dominant), labelled in the report as a
 guess.
+
+## Validation log (v1)
+
+- **Engine-binary incident (resolved):** early benchmarks used
+  `~/projects/llama.cpp/build/bin` (Debug, no SIMD) instead of the distro
+  `/usr/sbin/llama-server` — 8 vs 34 t/s on identical input. Run headers now
+  record engine bin+commit+version; always check `bench.engine` first.
+- **Ceiling model vs live k-curve:** implied BW_eff 17.7–19.0 GB/s across
+  k=33..39 (±4%) → decode is RAM-bandwidth-bound. `--calibrate-bandwidth`
+  probe (experts-on-CPU regime) measures 20.1 GB/s, consistent.
+- **Server telemetry vs llama-bench** (`results/llama-bench-crosscheck/`):
+  back-to-back, same configs (Tiel, ub 2048, q8_0 KV, -t 12 pinned both
+  sides), distro binaries. Server `/completion` `predicted_per_second` vs
+  llama-bench `tg256`: k=34 → 36.93 vs 39.15 t/s (94%), k=36 → 35.96 vs
+  36.74 (98%), k=38 → 34.90 vs 34.68 (101%). Telemetry is honest within
+  ~6%; the small low-k deficit is server/scheduling overhead. Note:
+  llama-bench has no `-c` (KV sized from benchmark lengths) — fine for
+  decode comparison since attention reads only the used sequence.
+- **Ambient load moves absolute numbers ~20% between sessions**; the run
+  header records `machine.loadavg` for exactly this reason. Compare
+  candidates within a run, not across runs.

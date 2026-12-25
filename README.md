@@ -48,8 +48,9 @@ across the k-curve, so `--bw-ram 18` is a good default here.
 experts on CPU; live value 20.1 GB/s). Opt-in `--prune-by-ceiling` skips
 remaining visits of already-measured candidates whose ceiling is more than
 `--prune-margin` (default 15%) below the best measured t/s — candidates
-without ceiling data are never pruned. Still pending for full v1:
-llama-bench cross-check of server telemetry.
+without ceiling data are never pruned. v1 complete: ceiling model
+validated against the live k-curve and cross-checked against llama-bench
+(server telemetry within ~6% — see NOTES.md validation log).
 
 **Session warm:** before benchmarking, the picker reads every model shard
 once (`bench.page_cache_warm_s` in the header) so measured runs don't

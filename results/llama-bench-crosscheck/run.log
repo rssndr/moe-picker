@@ -1,0 +1,11 @@
+[server] k=34: {'k': 34, 'server_decode_tps_median': 36.92789352765099, 'runs': [36.75598034875969, 36.92789352765099, 37.86247402870922], 'prompt_n': 39}
+[bench ] k=34: {'k': 34, 'bench_tg_tps': 39.15}
+[server] k=36: {'k': 36, 'server_decode_tps_median': 35.96380973065495, 'runs': [35.75820025625779, 35.96380973065495, 36.7986074027011], 'prompt_n': 39}
+[bench ] k=36: {'k': 36, 'bench_tg_tps': 36.74}
+[server] k=38: {'k': 38, 'server_decode_tps_median': 34.896168223521954, 'runs': [34.24125263062436, 34.896168223521954, 35.01454676609886], 'prompt_n': 39}
+[bench ] k=38: {'k': 38, 'bench_tg_tps': 34.68}
+
+=== SUMMARY ===
+k=34: server 36.93 t/s vs llama-bench tg 39.15 t/s (server/bench = 0.943)
+k=36: server 35.96 t/s vs llama-bench tg 36.74 t/s (server/bench = 0.979)
+k=38: server 34.90 t/s vs llama-bench tg 34.68 t/s (server/bench = 1.006)
