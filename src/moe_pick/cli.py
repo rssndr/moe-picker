@@ -43,8 +43,10 @@ def _engine_version(engine_bin: str):
     try:
         res = subprocess.run([resolved, "--version"], capture_output=True,
                              text=True, timeout=15)
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip().splitlines()[0]
+        # some builds print the version to stderr
+        out = (res.stdout + res.stderr).strip()
+        if res.returncode == 0 and out:
+            return out.splitlines()[0]
     except (OSError, subprocess.TimeoutExpired):
         pass
     return None
