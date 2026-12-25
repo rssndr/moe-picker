@@ -90,6 +90,16 @@ Revision history:
   decode t/s × active RAM bytes = effective BW; recorded in
   `bench.calibration`, overrides `--bw-ram`. Live-validated: 20.1 GB/s,
   consistent with the 17.7–19.0 GB/s curve-implied range.
+- r12 (v2.2, spec telemetry): measure records gain draft_n /
+  draft_n_accepted / accept_rate (filled from server timings when
+  present — spec candidates only); report shows a measured
+  "⚡ draft acc NN%" label and a "Measured spec speedups" footnote
+  pairing each spec candidate with the off candidate of the same
+  k/ub/kv. A *predictive* spec ceiling is deliberately NOT modeled:
+  it would need compute/draft cost ratios we will not guess (the naive
+  x(1+alpha*d) bound overpredicts the measured +32% by ~2.7x) — the
+  project's never-guess rule wins; realized numbers are reported
+  instead.
 - r11 (v2.2, KV spill): `enumerate_candidates` gains `kv_spill`
   (default False); candidates failing only on KV VRAM overflow emit
   fits=true with kv_location="ram-spill" + explanatory notes (engine

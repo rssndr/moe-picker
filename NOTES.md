@@ -152,6 +152,16 @@ guess.
   resident + margin <= cap, marked kv_location="ram-spill" with a ⚠
   report label; live-validated (Tiel k=39 at 262k: 33.6 t/s, VRAM peak
   7364 MB = resident + compute, KV in RAM — results/spill-demo/).
+- **Spec ceiling: measurement over prediction (v2.2):** a predictive
+  spec ceiling would need the draft/verify cost ratios; the naive
+  bandwidth-amortization bound (x(1+alpha*d) ~= x3.5 at alpha=0.85,
+  d=3) overpredicts the measured +32% speedup by ~2.7x, so any
+  predictive model would be guessing. Instead the picker records
+  realized draft acceptance (draft_n/draft_n_accepted from server
+  timings) on every run record and the report shows the measured
+  acceptance label plus realized speedups vs the same-k/ub/kv off
+  candidate. Spec candidates keep basis="spec-not-modeled" for the
+  ceiling column.
 - **Warmup A/B — cold run-1 NOT reproducible** (`results/warmup-ab/`):
   the v2 scout saw run 1 ~20% slow (26.0 → 31.2 → 33.2 t/s), which
   motivated a warmup fix. A controlled A/B on one Sage config (k=32,

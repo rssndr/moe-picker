@@ -57,8 +57,10 @@ validated against the live k-curve and cross-checked against llama-bench
 draft variants to the candidate grid (requires a model with
 `next_predict_count > 0`; the draft's own KV cache is added to the VRAM
 budget). Live on Sage-A1.5: **off 36.7 t/s → mtp3cpu 48.3 t/s (+32%)**
-at k=32 — spec candidates carry no ceiling annotation (acceptance rate
-unknown a priori). See results/spec-grid-demo/.
+at k=32 — spec candidates carry no ceiling annotation (a predictive
+spec ceiling would require guessing cost ratios; the report instead
+shows measured draft acceptance and realized speedups vs the same-config
+off candidate). See results/spec-grid-demo/.
 
 **Session warm:** before benchmarking, the picker reads every model shard
 once (`bench.page_cache_warm_s` in the header) so measured runs don't
