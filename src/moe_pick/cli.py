@@ -147,7 +147,7 @@ def _run_bw_probe(engine_bin: str, model: dict, port: int,
                   base_flags: list[str], kv_type: str, n_predict: int,
                   log_path: str, moe_flags: list[str], ncmoe: int,
                   ot_flags: list[str], nkvo: bool,
-                  sampling: dict | None) -> dict:
+                  sampling: dict | None, prompt: str = BENCH_PROMPT) -> dict:
     """One bandwidth probe server load (r22 refactor of calibrate_bw_ram).
 
     moe_flags are the placement flags ("-cmoe" or "-ncmoe k"); ncmoe is
@@ -161,8 +161,8 @@ def _run_bw_probe(engine_bin: str, model: dict, port: int,
                     base_flags=base_flags, sampling=sampling)
     try:
         load_s = server.start(probe_flags, log_path)
-        server.complete(BENCH_PROMPT, n_predict=min(32, n_predict))  # warmup
-        resp = server.complete(BENCH_PROMPT, n_predict=n_predict)
+        server.complete(prompt, n_predict=min(32, n_predict))  # warmup
+        resp = server.complete(prompt, n_predict=n_predict)
         tps = parse_timings(resp)["decode_tps"]
         if not tps:
             raise BenchError("calibration probe produced no decode t/s")
@@ -182,7 +182,8 @@ def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[s
                      nkvo: bool = False,
                      sampling: dict | None = None,
                      bw_vram_gbs: float | None = None,
-                     probe_b_ncmoe: list[int] | None = None) -> tuple[float, dict]:
+                     probe_b_ncmoe: list[int] | None = None,
+                     prompt: str = BENCH_PROMPT) -> tuple[float, dict]:
     """Active calibration of the additive ceiling model's bandwidths (r22).
 
     TWO-PROBE (r22, review round 3 item 1): probe A runs -cmoe (all routed
@@ -220,7 +221,8 @@ def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[s
 
     # --- probe A: -cmoe (RAM-side dominant) ---
     pa = _run_bw_probe(engine_bin, model, port, base_flags, kv_type,
-                       n_predict, log_path, ["-cmoe"], L, ot, nkvo, sampling)
+                       n_predict, log_path, ["-cmoe"], L, ot, nkvo, sampling,
+                       prompt)
     t_a = 1.0 / pa["tps"]
     r_a, v_a = pa["active"]["ram"] / 1e9, pa["active"].get("vram", 0) / 1e9
     bw_implied = pa["active"]["ram"] * pa["tps"] / 1e9
@@ -243,7 +245,8 @@ def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[s
             pb = _run_bw_probe(engine_bin, model, port, base_flags, kv_type,
                                n_predict,
                                log_path.replace(".log", f"-b{k_b}.log"),
-                               ["-ncmoe", str(k_b)], k_b, ot, nkvo, sampling)
+                               ["-ncmoe", str(k_b)], k_b, ot, nkvo, sampling,
+                               prompt)
             k_b_used = k_b
             break
         except BenchError as e:
@@ -394,6 +397,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--top-k", type=int, default=20,
                    help="sampling top_k for bench completions (default: 20; "
                         "0 disables)")
+    p.add_argument("--seed", type=int, default=42,
+                   help="fixed sampling seed for bench completions "
+                        "(default: 42; r22 review item 3 — without a fixed "
+                        "seed every run samples a different continuation, "
+                        "adding noise to spec-candidate t/s). Recorded in "
+                        "the run header")
+    p.add_argument("--prompt-file", default=None,
+                   help="text file used as the bench prompt instead of the "
+                        "built-in one (r22 review item 3 — match your actual "
+                        "usage; MTP acceptance depends heavily on content). "
+                        "Recorded in the run header")
     p.add_argument("--extra-flags", default="",
                    help="extra raw llama-server flags, shell-split passthrough "
                         "(e.g. \"-fa on -b 4096 --load-mode none\")")
@@ -658,7 +672,14 @@ def main(argv=None) -> int:
     # sampling-dependent: measured 88.5% at temp 0 vs ~51% at temp 1.0
     # on Sage, +43% speedup evaporating to -3%). Recorded in the header.
     sampling = {"temperature": args.temperature,
-                "top_p": args.top_p, "top_k": args.top_k}
+                "top_p": args.top_p, "top_k": args.top_k,
+                "seed": args.seed}
+    # Bench prompt (r22 review item 3): --prompt-file overrides the
+    # built-in BENCH_PROMPT so the benchmark matches actual usage.
+    bench_prompt = BENCH_PROMPT
+    if args.prompt_file:
+        with open(args.prompt_file, encoding="utf-8") as f:
+            bench_prompt = f.read()
 
     # -b (logical batch) caps -ub: n_ubatch = min(n_batch, n_ubatch)
     # (llama-context.cpp:321). Without -b, ub values above the default
@@ -754,7 +775,7 @@ def main(argv=None) -> int:
                     os.path.join(logs_dir, "calibration.log"),
                     ot_flags=ot_probe_flags, nkvo=probe_nkvo,
                     sampling=sampling, bw_vram_gbs=bw_vram_flag,
-                    probe_b_ncmoe=probe_b_ks)
+                    probe_b_ncmoe=probe_b_ks, prompt=bench_prompt)
             except BenchError as e:
                 # A failed probe must not kill the run: continue without
                 # ceiling data (same degrade-don't-guess philosophy as the
@@ -848,6 +869,7 @@ def main(argv=None) -> int:
                   "bw_ram_gbs": bw_ram, "bw_ram_source": bw_ram_source,
                   "bw_vram_gbs": bw_vram, "bw_vram_source": bw_vram_source,
                   "ceiling_skip_reason": ceiling_skip_reason,
+                  "prompt_file": args.prompt_file,
                   "ceiling_seq_len": ceiling_seq_len,
                   "calibration": calibration,
                   "prune_by_ceiling": args.prune_by_ceiling,
@@ -873,7 +895,7 @@ def main(argv=None) -> int:
     # (~4 chars/token) so the warmup completion fills the largest batch
     # and CUDA's large-batch working memory is actually allocated.
     max_ub = max(ub_grid)
-    warmup_prompt = prefill_prompt or (BENCH_PROMPT * (max_ub // 40 + 2))
+    warmup_prompt = prefill_prompt or (bench_prompt * (max_ub // 40 + 2))
 
     preflight = None
     if not args.fit_only and not args.no_preflight \
@@ -1007,7 +1029,7 @@ def main(argv=None) -> int:
                     records = run_candidate(
                         server, cand, runs=args.runs, cooldown_s=args.cooldown,
                         clock_sampler=ClockSampler(), prefill_prompt=prefill_prompt,
-                        warmup_runs=args.warmup_runs)
+                        warmup_runs=args.warmup_runs, prompt=bench_prompt)
                 except BenchError as e:
                     records = [_error_record(cid, order, str(e))]
                 for rec in records:

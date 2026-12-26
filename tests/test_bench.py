@@ -376,6 +376,18 @@ class TestServerHTTP(unittest.TestCase):
                           "cache_prompt": False, "ignore_eos": True,
                           "temperature": 1.0, "top_p": 0.95, "top_k": 20})
 
+    def test_complete_payload_includes_seed(self):
+        # r22 review item 3: a fixed seed makes sampled runs deterministic
+        server = Server("/fake/bin", "/models/m.gguf", port=8181,
+                        sampling={"temperature": 1.0, "top_p": 0.95,
+                                  "top_k": 20, "seed": 42})
+        with mock.patch("urllib.request.urlopen",
+                        return_value=fake_response(COMPLETION_RESPONSE)) as urlopen:
+            server.complete("hello", n_predict=32)
+        payload = json.loads(urlopen.call_args[0][0].data.decode())
+        self.assertEqual(payload["seed"], 42)
+        self.assertEqual(payload["temperature"], 1.0)
+
     def test_complete_http_error_raises_bench_error(self):
         import io
         server = Server("/fake/bin", "/models/m.gguf")

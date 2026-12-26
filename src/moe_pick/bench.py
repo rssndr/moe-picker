@@ -476,7 +476,8 @@ def _measure_record(candidate_id: int, phase: str, run: int) -> dict:
 def run_candidate(server: Server, candidate: dict, *, runs: int,
                   cooldown_s: float, clock_sampler: ClockSampler | None = None,
                   prefill_prompt: str | None = None,
-                  warmup_runs: int = 1) -> list[dict]:
+                  warmup_runs: int = 1,
+                  prompt: str | None = None) -> list[dict]:
     """One benchmark "battery" for one candidate: load + warmup(s) + optional
     prefill probe + N measured runs; returns Interface 3 measure records.
 
@@ -543,7 +544,7 @@ def run_candidate(server: Server, candidate: dict, *, runs: int,
     cid = candidate["id"]
     flags = list(candidate.get("flags") or [])
     log_path = candidate.get("log_path") or f"bench-candidate-{cid}.server.log"
-    prompt = candidate.get("prompt") or BENCH_PROMPT
+    prompt = prompt or candidate.get("prompt") or BENCH_PROMPT
     n_predict = candidate.get("n_predict") or BENCH_N_PREDICT
 
     records: list[dict] = []

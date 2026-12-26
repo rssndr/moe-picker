@@ -126,14 +126,16 @@ class TestCliFitOnly(unittest.TestCase):
         with open(os.path.join(out_dir, "results.jsonl")) as f:
             header = json.loads(f.readline())
         self.assertEqual(header["bench"]["sampling"],
-                         {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+                         {"temperature": 1.0, "top_p": 0.95, "top_k": 20,
+                          "seed": 42})
         rc, out_dir = self._run(["--temperature", "0", "--top-p", "1.0",
-                                 "--top-k", "0"])
+                                 "--top-k", "0", "--seed", "7"])
         self.assertEqual(rc, 0)
         with open(os.path.join(out_dir, "results.jsonl")) as f:
             header = json.loads(f.readline())
         self.assertEqual(header["bench"]["sampling"],
-                         {"temperature": 0, "top_p": 1.0, "top_k": 0})
+                         {"temperature": 0, "top_p": 1.0, "top_k": 0,
+                          "seed": 7})
 
     def test_draft_cache_type_flags_recorded_and_emitted(self):
         # r20 (review point 4): engines with -ctkd/-ctvd get the draft KV
@@ -1433,6 +1435,47 @@ class TestTwoProbeFallback(unittest.TestCase):
         # k=1 loaded -> solve attempted (may be implausible for the mock
         # tps, but probe_b must record k=1, not k=0)
         self.assertEqual(info.get("probe_b", {}).get("config"), "-ncmoe 1")
+
+
+class TestPromptFile(unittest.TestCase):
+    """r22 review item 3: --prompt-file replaces the bench prompt and is
+    recorded; run_candidate receives it."""
+
+    def test_prompt_file_recorded_and_passed(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt",
+                                         delete=False) as f:
+            f.write("CUSTOM BENCH PROMPT MARKER")
+            path = f.name
+        self.addCleanup(os.unlink, path)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "8192",
+                "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
+                "--out-dir", tmp.name, "--limit", "1", "--runs", "1",
+                "--rounds", "1", "--cooldown", "0", "--no-warm",
+                "--no-calibrate-bandwidth", "--no-preflight",
+                "--prompt-file", path]
+        record = {"kind": "measure", "candidate_id": 1, "order": None,
+                  "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
+                  "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
+                  "clock_avg_mhz": 1000.0, "throttle": False, "error": None}
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc"), \
+             mock.patch.object(cli, "_engine_version", return_value="v"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "Server"), \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "warm_page_cache", return_value=1.0), \
+             mock.patch.object(cli, "run_candidate",
+                               return_value=[dict(record)]) as mock_rc:
+            rc = cli.main(argv)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(tmp.name, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["bench"]["prompt_file"], path)
+        kwargs = mock_rc.call_args[1]
+        self.assertEqual(kwargs.get("prompt"), "CUSTOM BENCH PROMPT MARKER")
 
 
 class TestPreflightWarmupPrompt(unittest.TestCase):
