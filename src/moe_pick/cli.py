@@ -17,7 +17,7 @@ import time
 
 from .gguf import load_model, ModelError
 from .placement import (enumerate_candidates, find_cpu_tensor_stems,
-                       kv_bytes, PlacementError)
+                       indexer_bytes, kv_bytes, PlacementError)
 from .ceiling import annotate_candidate, active_bytes, should_prune
 from .bench import (Server, ClockSampler, make_order, run_candidate, BenchError,
                     BENCH_N_PREDICT, BENCH_PROMPT, parse_timings)
@@ -194,8 +194,9 @@ def _probe_kv_overflows(candidates: list[dict], model: dict, ctx: int,
         return False
     resident = min(c["resident_bytes"] for c in full_k)
     cap_bytes = full_k[0]["vram_cap_bytes"]
-    kv = kv_bytes(model, ctx, kv_type)
-    return resident + kv + margin_mb * 1024 ** 2 > cap_bytes
+    # context cache = KV + QSA indexer (r17); both move with -nkvo
+    cache = kv_bytes(model, ctx, kv_type) + indexer_bytes(model, ctx, kv_type)
+    return resident + cache + margin_mb * 1024 ** 2 > cap_bytes
 
 
 def _error_record(cid: int, order: int, msg: str) -> dict:
@@ -447,7 +448,8 @@ def main(argv=None) -> int:
                 # bogus 1.8 GB/s (thrash) instead of failing. Guard: skip
                 # when model + KV would exceed 85% of RAM.
                 ram_total = _ram_total_bytes()
-                probe_kv = kv_bytes(model, args.ctx, kv_grid[0])
+                probe_kv = (kv_bytes(model, args.ctx, kv_grid[0])
+                            + indexer_bytes(model, args.ctx, kv_grid[0]))
                 ram_needed = model.get("size_bytes", 0) + probe_kv
                 if ram_total is None:
                     skip_reason = "RAM size unknown; -nkvo probe unsafe"

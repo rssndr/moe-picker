@@ -68,7 +68,17 @@ Assumptions (v0):
   separately.
 """
 
+import re
+
 _MiB = 1024 * 1024
+
+# K/V-carrying attention tensor names (exact match): separate K or V
+# weights. Fused attn_qkv.weight deliberately does NOT match — on
+# qwen35moe recurrent layers it is the gated-delta-net QKV projection,
+# not a KV cache (verified on Sage/Tiel tensor inventories, r17); MLA
+# names (attn_kv_a_mqa etc.) are rejected in _validate_model.
+# group(1) = layer index, group(2) = "k" | "v".
+_ATTN_KV_RE = re.compile(r"^blk\.(\d+)\.attn_(k|v)\.weight$")
 
 # KV cache type table: name -> (blck_size, type_size_bytes).
 # Verified against ggml/src/ggml.c type_traits + ggml/src/ggml-common.h
@@ -106,39 +116,179 @@ def _type_traits(kv_type: str) -> tuple[int, int]:
         ) from None
 
 
+def attention_layers(model: dict) -> list[int]:
+    """Trunk layers that carry a KV cache in the MAIN context.
+
+    Ground truth (verified against llama.cpp source and with a memory-
+    breakdown probe against the built engine, r17): the main-context
+    attention filter is `il < hparams.n_layer() && !is_recr(il)`
+    (llama-model.cpp, QWEN35MOE/QWEN4EXP case) — TRUNK layers only; MTP
+    (nextn) layers belong to the separate draft context and are never
+    attended by the trunk graph. is_recr comes from metadata
+    `attention.recurrent_layers` or is derived from
+    `full_attention_interval` (qwen35moe.cpp:20-26).
+
+    Derivation order:
+    1. metadata `attention.recurrent_layers` (bool array, authoritative);
+    2. metadata `full_attention_interval` — derived per the engine rule
+       (trunk layer i is recurrent iff (i+1) % interval != 0);
+    3. tensor inventory: trunk layers with separate attn_k.weight /
+       attn_v.weight (fused attn_qkv.weight does NOT count — on qwen35moe
+       recurrent layers it is the gated-delta-net projection, verified on
+       Sage/Tiel).
+
+    When metadata and tensors can both determine the set they must
+    agree — disagreement raises PlacementError (fail loudly, never
+    guess). Raises PlacementError when nothing can determine the set.
+
+    Matches the engine exactly on the real models (r17, probe-verified):
+    Qwen4 10, Sage 10, Tiel 10 trunk KV layers (of 41/41/40 total).
+    """
+    L = model["block_count"]
+    nextn = model.get("next_predict_count") or 0
+    trunk = L - nextn
+    meta = model.get("metadata", {})
+
+    from_meta = None
+    rec = meta.get("attention.recurrent_layers")
+    if rec is not None:
+        if not isinstance(rec, list) or len(rec) != L:
+            raise PlacementError(
+                f"attention.recurrent_layers must be a bool array of "
+                f"length block_count ({L}), got "
+                f"{type(rec).__name__} len "
+                f"{len(rec) if isinstance(rec, list) else 'n/a'}"
+            )
+        from_meta = sorted(i for i in range(trunk) if not rec[i])
+    else:
+        interval = meta.get("full_attention_interval")
+        if isinstance(interval, int) and interval > 0:
+            from_meta = sorted(
+                i for i in range(trunk) if (i + 1) % interval == 0
+            )
+
+    from_tensors = set()
+    for t in model.get("tensors", []):
+        m = _ATTN_KV_RE.match(t["name"])
+        if m and int(m.group(1)) < trunk:
+            from_tensors.add(int(m.group(1)))
+    from_tensors = sorted(from_tensors)
+
+    if from_meta is not None and from_tensors and from_meta != from_tensors:
+        raise PlacementError(
+            f"attention-layer mismatch: metadata implies KV layers "
+            f"{from_meta} but the tensor inventory has separate "
+            f"attn_k/attn_v weights on {from_tensors}; refusing to guess "
+            f"which is right"
+        )
+    layers = from_meta if from_meta is not None else from_tensors
+    if not layers:
+        raise PlacementError(
+            "no KV-carrying attention layers determinable (no recurrent-"
+            "layer metadata and no separate attn_k/attn_v tensors); "
+            "MLA-style, fused-QKV-only or otherwise unmodelled attention "
+            "— KV byte math would be wrong"
+        )
+    return layers
+
+
+def indexer_bytes(model: dict, ctx: int, kv_type: str,
+                 n_layers: int | None = None) -> int:
+    """QSA indexer cache bytes (qwen4exp sparse attention), r17.
+
+    Probe-verified against the built engine (llama_get_memory_breakdown):
+    on Qwen4 the ctx-linear context cost is KV (trunk attention layers
+    x K+V rows) PLUS an indexer cache of 2 matrices x
+    `attention.indexer.key_length` elements per token per trunk attention
+    layer, at the SAME type as the main KV cache (measured: q4_0 slope
+    7200 B/token = 5760 KV + 1440 indexer; q8_0 slope 13600 = 10880 +
+    2720 — exact match on both). Models without indexer metadata
+    return 0 (Sage/Tiel verified: slope = pure KV). The indexer cache
+    follows -nkvo to CPU like the main KV cache (probe-verified: GPU
+    context drops to 0 under -nkvo).
+
+    n_layers defaults to the trunk attention-layer count (main context);
+    pass the draft layer count for the MTP draft context (source-derived:
+    the draft context's indexer filter covers the MTP layers,
+    llama-model.cpp QWEN4EXP MTP case — not separately probe-verified).
+
+    The recurrent (SSM) state is a separate FIXED-size-per-sequence
+    allocation (measured 65-68 MiB on these models, independent of ctx
+    and KV type) — not modelled here; absorbed by margin_mb.
+    """
+    meta = model.get("metadata", {})
+    key_len = meta.get("attention.indexer.key_length")
+    if not isinstance(key_len, int) or key_len <= 0:
+        return 0
+    blck_size, type_size = _type_traits(kv_type)
+    if blck_size > 1 and key_len % blck_size != 0:
+        raise PlacementError(
+            f"indexer row not block-aligned for {kv_type}: "
+            f"attention.indexer.key_length ({key_len}) not a multiple of "
+            f"block size {blck_size}"
+        )
+    blocks = -(-(key_len * ctx) // blck_size)
+    per_layer = 2 * blocks * type_size  # K and V indexer matrices
+    n = n_layers if n_layers is not None else len(attention_layers(model))
+    return n * per_layer
+
+
 def kv_bytes(model: dict, ctx: int, kv_type: str,
              n_layers: int | None = None) -> int:
     """KV cache bytes for the given context length and KV quant type.
 
-    Per layer, K and V each hold head_count_kv * head_dim elements per
-    token (src/llama-kv-cache.cpp:209,233-234). Total elements per layer
-    per matrix = head_count_kv * head_dim * ctx; K and V double that.
+    Per attention layer, K holds head_count_kv * head_dim elements per token
+    and V holds head_count_kv * value_length (value_length defaults to
+    head_dim when the metadata key is absent) — src/llama-kv-cache.cpp:
+    209-210,233-234 uses per-layer n_embd_k_gqa(il)/n_embd_v_gqa(il).
+    Total elements per matrix per layer = row elements * ctx; K and V are
+    sized separately.
 
-    For quantized types (blck_size > 1) the per-row element count
-    n_embd_k_gqa = head_count_kv * head_dim must be a multiple of the
-    block size — ggml allocates/pads per row (ggml_row_size asserts
-    ne % blck_size == 0). Raises PlacementError otherwise instead of
-    silently misestimating with a ceil over the flattened total.
+    Layer count (r17): defaults to the number of attention layers derived
+    from the tensor inventory (attention_layers) — NOT block_count, which
+    overestimates KV ~3.7x on hybrid/recurrent models (real finding: Qwen4,
+    Sage and Tiel are all hybrids with attention on ~1/4 of layers).
+    Pass n_layers explicitly for the MTP draft model's own KV cache (v2
+    spec candidates; draft layers are dense attention per qwen35moe.cpp).
+
+    For quantized types (blck_size > 1) each row's element count must be a
+    multiple of the block size — ggml allocates/pads per row
+    (ggml_row_size asserts ne % blck_size == 0). Raises PlacementError
+    otherwise instead of silently misestimating with a ceil over the
+    flattened total.
 
     Single sequence (-np 1) assumed; compute buffer is not included here
-    (folded into margin_mb by enumerate_candidates). n_layers defaults to
-    the model's block_count; pass next_predict_count for the MTP draft
-    model's own KV cache (v2 spec candidates).
+    (folded into margin_mb by enumerate_candidates). The recurrent (SSM)
+    state of hybrid models is a separate, fixed-size-per-sequence
+    allocation (llama-memory-recurrent.cpp) that is NOT modelled — it is
+    independent of ctx and absorbed by margin_mb (documented in NOTES.md).
     """
-    blck_size, type_size = _type_traits(kv_type)
-    n_embd_k_gqa = model["head_count_kv"] * model["head_dim"]
-    if blck_size > 1 and n_embd_k_gqa % blck_size != 0:
+    hkv = model["head_count_kv"]
+    if not isinstance(hkv, int) or not isinstance(model["head_dim"], int):
         raise PlacementError(
-            f"KV row not block-aligned for {kv_type}: head_count_kv "
-            f"({model['head_count_kv']}) * head_dim ({model['head_dim']}) = "
-            f"{n_embd_k_gqa} elements per row, not a multiple of block size "
-            f"{blck_size}; ggml pads per row so the byte estimate would be "
-            f"wrong"
+            f"head_count_kv/head_dim must be ints, got "
+            f"{hkv!r}/{model['head_dim']!r} (per-layer arrays are rejected "
+            "at ingest)"
         )
-    elements_per_matrix = n_embd_k_gqa * ctx
-    blocks = -(-elements_per_matrix // blck_size)  # ceil division
-    per_layer = 2 * blocks * type_size  # K + V
-    return (n_layers if n_layers is not None else model["block_count"]) * per_layer
+    v_dim = model.get("value_length") or model["head_dim"]
+    blck_size, type_size = _type_traits(kv_type)
+
+    def row_bytes(row_elems: int, what: str) -> int:
+        if blck_size > 1 and row_elems % blck_size != 0:
+            raise PlacementError(
+                f"KV row not block-aligned for {kv_type}: {what} row is "
+                f"{row_elems} elements, not a multiple of block size "
+                f"{blck_size}; ggml pads per row so the byte estimate would "
+                f"be wrong"
+            )
+        blocks = -(-(row_elems * ctx) // blck_size)  # ceil division
+        return blocks * type_size
+
+    k_row = hkv * model["head_dim"]
+    v_row = hkv * v_dim
+    per_layer = row_bytes(k_row, "K") + row_bytes(v_row, "V")
+    n = n_layers if n_layers is not None else len(attention_layers(model))
+    return n * per_layer
 
 
 def _cross_check_head_dim(model: dict) -> None:
@@ -146,32 +296,39 @@ def _cross_check_head_dim(model: dict) -> None:
 
     For 2D attn_k/attn_v weight tensors the GGUF dims are
     [n_embd, n_embd_k/v_gqa] (ne[0] fastest-varying), so dims[-1] is the
-    output dim = head_count_kv * head_dim. On mismatch raise PlacementError
-    with both values — fail loudly, never guess (a real gemma4 GGUF has
-    metadata key_length=512 while attn_k.weight dims imply head_dim=256).
+    output dim = head_count_kv * head_dim (K) or head_count_kv *
+    value_length (V). On mismatch raise PlacementError with both values —
+    fail loudly, never guess (a real gemma4 GGUF has metadata
+    key_length=512 while attn_k.weight dims imply head_dim=256).
+
+    Exact suffix match only (r17): the previous substring check
+    ("attn_k" in name) also matched MLA names like attn_kv_a_mqa.weight,
+    producing a misleading head_dim error instead of the clear MLA
+    rejection in _validate_model. Fused attn_qkv.weight is excluded here
+    (its output dim is q+k+v, not a single K/V row).
     """
     hkv = model["head_count_kv"]
-    hkd = hkv * model["head_dim"]
+    k_dim = hkv * model["head_dim"]
+    v_dim = hkv * (model.get("value_length") or model["head_dim"])
     for t in model["tensors"]:
-        if t["group"] != "attn":
-            continue
-        name = t["name"]
-        if "attn_k" not in name and "attn_v" not in name:
+        m = _ATTN_KV_RE.match(t["name"])
+        if not m:
             continue
         dims = t.get("dims")
         if not dims or len(dims) != 2:
             continue  # 1D norm/bias tensors carry no head_dim signal
         out_dim = dims[-1]
-        if out_dim != hkd:
+        expected = k_dim if m.group(2) == "k" else v_dim
+        if out_dim != expected:
             if hkv and out_dim % hkv == 0:
                 implied = out_dim // hkv
             else:
                 implied = f"non-integer ({out_dim}/{hkv})"
             raise PlacementError(
                 f"head_dim mismatch: metadata head_dim={model['head_dim']} "
-                f"(head_count_kv={hkv} -> expected attn_k/v output dim {hkd}) "
-                f"but tensor {name!r} has output dim {out_dim} "
-                f"(implies head_dim={implied})"
+                f"(head_count_kv={hkv}) implies attn_{m.group(2)} output dim "
+                f"{expected} but tensor {t['name']!r} has output dim "
+                f"{out_dim} (implies head_dim={implied})"
             )
 
 
@@ -182,55 +339,53 @@ def _validate_model(model: dict) -> None:
     covered by the -ncmoe/-cmoe overrides, so they stay GPU-resident for
     every k and their bytes join the resident base. Latent experts / MLA
     are still rejected.
+
+    r17 guards (external review findings, verified against llama.cpp
+    source and real GGUFs):
+    - MLA (DeepSeek-style): flagged by attention.kv_lora_rank /
+      q_lora_rank, NOT only expert_latent_length. Rejected here with a
+      clear message before the head_dim cross-check can produce a
+      misleading error.
+    - Sliding-window attention (SWA): attention.sliding_window present
+      (gemma3/gemma4/gpt-oss class). Windowed layers hold only the
+      window, and some archs share KV across layers (gemma4
+      kv_source_impl) — the uniform per-layer KV math would be wrong.
+    - Hybrid/recurrent models are NOT rejected: attention_layers()
+      derives the KV-carrying layer set from the tensor inventory, which
+      matches the engine's attention filter exactly (verified on Qwen4,
+      Sage, Tiel). Their fixed-size recurrent (SSM) state is a documented
+      omission absorbed by margin_mb.
     """
+    metadata = model.get("metadata", {})
+    if metadata.get("attention.kv_lora_rank") is not None \
+            or metadata.get("attention.q_lora_rank") is not None:
+        raise PlacementError(
+            "MLA attention (attention.kv_lora_rank/q_lora_rank set, "
+            "DeepSeek-style) is not modelled; KV byte math would be wrong"
+        )
     if model.get("expert_latent_length") is not None:
         raise PlacementError(
             "latent experts / MLA (expert_latent_length set) are not modelled "
             "in v0; KV byte math would be wrong"
         )
+    if metadata.get("attention.sliding_window") is not None:
+        raise PlacementError(
+            "sliding-window attention (attention.sliding_window set) is not "
+            "modelled; windowed layers hold only the window and some "
+            "architectures share KV across layers, so the uniform per-layer "
+            "KV math would be wrong"
+        )
+    known_groups = {"embd", "attn", "expert", "shared_expert", "other"}
+    for t in model["tensors"]:
+        if t["group"] not in known_groups:
+            raise PlacementError(
+                f"unknown tensor group {t['group']!r} in {t['name']!r}"
+            )
     if model.get("expert_count", 0) == 0:
         raise PlacementError("not an MoE model: expert_count == 0")
     if not any(t["group"] == "expert" for t in model["tensors"]):
         raise PlacementError("not an MoE model: no expert-group tensors")
     _cross_check_head_dim(model)
-
-
-def _layer_bytes(model: dict) -> tuple[list[int], list[int], int, int, int]:
-    """Sum tensor n_bytes by group and layer.
-
-    Returns (attn_per_layer, expert_per_layer, embd_bytes, other_bytes,
-    shared_bytes_total). attn/expert lists are indexed by layer (length =
-    block_count).
-
-    Shared-expert bytes are collected as a single TOTAL, not per-layer:
-    the -ncmoe/-cmoe override regex matches routed `ffn_*_exps` tensors
-    only (common/common.h:1330), so shared experts are GPU-resident for
-    every k and only the k-independent total enters the resident base.
-    Tensor inventory is ground truth — shexp tensors are counted even
-    when metadata expert_shared_feed_forward_length is 0.
-    """
-    L = model["block_count"]
-    attn = [0] * L
-    expert = [0] * L
-    embd = 0
-    other = 0
-    shared = 0
-    for t in model["tensors"]:
-        group = t["group"]
-        n = t["n_bytes"]
-        if group == "attn":
-            attn[t["layer"]] += n
-        elif group == "expert":
-            expert[t["layer"]] += n
-        elif group == "embd":
-            embd += n
-        elif group == "other":
-            other += n
-        elif group == "shared_expert":
-            shared += n
-        else:
-            raise PlacementError(f"unknown tensor group {group!r} in {t['name']!r}")
-    return attn, expert, embd, other, shared
 
 
 SPEC_VARIANTS = {
@@ -283,11 +438,17 @@ def find_cpu_tensor_stems(model: dict, min_bytes: int) -> list[dict]:
     Per-layer tensors are deliberately out of scope (offloading e.g. all
     attention would change decode fundamentally; that is a different
     feature). Combinations of multiple stems are not enumerated.
+
+    token_embd.weight is skipped: the engine always keeps the input
+    embedding on CPU (llama-model.cpp dev_input = cpu_dev), so an
+    '-ot token_embd=CPU' variant would be a no-op duplicate (r17).
     """
     stems = {}
     for t in model["tensors"]:
         if t.get("layer") is not None or t["group"] not in ("embd", "other"):
             continue
+        if t["name"] == "token_embd.weight":
+            continue  # always CPU-resident in the engine — no-op override
         stem = t["name"]
         for suffix in (".weight", ".bias"):
             if stem.endswith(suffix):
@@ -374,20 +535,42 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
         )
     L = model["block_count"]
     n_draft_layers = model.get("next_predict_count") or 0
-    attn, expert, embd, other, shared = _layer_bytes(model)
+    trunk = L - n_draft_layers
 
     vram_cap_bytes = vram_cap_mb * _MiB
     margin_bytes = margin_mb * _MiB
 
-    # GPU-resident weight bytes per k: attn (all layers) + embd + other
-    # + shared_expert (all layers, k-independent) + expert bytes for
-    # layers k..L-1 (routed experts of the first k layers on CPU).
-    attn_total = sum(attn)
-    base_resident = attn_total + embd + other + shared
-    # suffix_expert[k] = sum of expert bytes for layers k..L-1
-    suffix_expert = [0] * (L + 1)
-    for k in range(L - 1, -1, -1):
-        suffix_expert[k] = suffix_expert[k + 1] + expert[k]
+    # GPU-resident weight bytes for -ncmoe k under a spec variant (r17,
+    # probe-verified against the built engine's memory breakdown):
+    # - routed experts of the first k layers are on CPU (-ncmoe k / -cmoe);
+    # - MTP (nextn) layer tensors are IGNORED by the engine when spec
+    #   decoding is off ("model has unused tensor blk.40.*" warnings) —
+    #   excluded for the "off" variant (Qwen4: 566 MiB overestimate
+    #   before this fix);
+    # - with --spec-draft-cpu-moe (mtp*cpu variants) the draft's MoE
+    #   weights stay on CPU; other draft tensors follow -ngl.
+    def resident_for(k: int, variant: str) -> int:
+        total = 0
+        for t in model["tensors"]:
+            layer = t["layer"]
+            is_mtp = layer is not None and layer >= trunk
+            if t["name"] == "token_embd.weight":
+                # The input embedding is ALWAYS kept on CPU by the engine,
+                # regardless of -ngl (llama-model.cpp: "there is very little
+                # benefit to offloading the input layer, so always keep it
+                # on the CPU", dev_input = cpu_dev). Probe-verified r17:
+                # Qwen4 resident 3181 -> 2848 MiB, matching the engine's
+                # CUDA model buffer exactly.
+                continue
+            if variant == "off" and is_mtp:
+                continue
+            if t["group"] == "expert" and layer is not None:
+                if layer < k:
+                    continue
+                if is_mtp and variant in ("mtp1cpu", "mtp3cpu"):
+                    continue
+            total += t["n_bytes"]
+        return total
 
     # [None] = base variant; each detected stem adds a '-ot <stem>=CPU'
     # variant innermost in the grid.
@@ -397,14 +580,17 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
     candidates = []
     cid = 0
     for k in range(L + 1):
-        resident_bytes = base_resident + suffix_expert[k]
         for ub in ub_grid:
             for kv_type in kv_grid:
                 kv = kv_bytes(model, ctx, kv_type)
-                # nkvo=True: entire KV cache on CPU (-nkvo), excluded from
-                # the VRAM budget.
-                kv_vram = 0 if nkvo else kv
+                idx = indexer_bytes(model, ctx, kv_type)
+                # main-context cache bytes (KV + QSA indexer); nkvo=True
+                # moves the whole context cache to CPU (-nkvo, probe-
+                # verified r17), excluded from the VRAM budget.
+                ctx_cache = kv + idx
+                ctx_vram = 0 if nkvo else ctx_cache
                 for variant in spec_grid:
+                    resident_bytes = resident_for(k, variant)
                     for stem in cpu_stems:
                         cid += 1
                         stem_bytes = stem["bytes"] if stem else 0
@@ -413,9 +599,13 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                         draft_kv = (kv_bytes(model, ctx, kv_type,
                                              n_layers=n_draft_layers)
                                     if variant != "off" else 0)
-                        draft_kv_vram = 0 if nkvo else draft_kv
-                        total_bytes = resident_bytes + kv + draft_kv
-                        vram_needed = (resident + kv_vram + draft_kv_vram
+                        draft_idx = (indexer_bytes(model, ctx, kv_type,
+                                                   n_layers=n_draft_layers)
+                                     if variant != "off" else 0)
+                        draft_cache = draft_kv + draft_idx
+                        draft_vram = 0 if nkvo else draft_cache
+                        total_bytes = resident_bytes + ctx_cache + draft_cache
+                        vram_needed = (resident + ctx_vram + draft_vram
                                        + margin_bytes)
                         fits = vram_needed <= vram_cap_bytes
                         kv_location = "cpu" if nkvo else "vram"
@@ -432,13 +622,16 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                             fits = True
                             kv_location = "ram-spill"
                             notes = (
-                                f"KV {kv_vram/_MiB:.0f} MiB"
-                                + (f" + draft KV {draft_kv_vram/_MiB:.0f} MiB"
-                                   if draft_kv_vram else "")
-                                + " exceeds VRAM headroom; loads with KV in RAM on "
-                                  "engines with auto-KV-offload (verified on distro "
-                                  "10015). Compute buffers scale with ctx/batch/fa "
-                                  "and must fit within margin_mb."
+                                f"context cache {ctx_vram/_MiB:.0f} MiB"
+                                + (f" (KV {kv/_MiB:.0f} + indexer "
+                                   f"{idx/_MiB:.0f})" if idx else "")
+                                + (f" + draft {draft_vram/_MiB:.0f} MiB"
+                                   if draft_vram else "")
+                                + " exceeds VRAM headroom; loads with the cache "
+                                  "in RAM on engines with auto-KV-offload "
+                                  "(verified on distro 10015). Compute buffers "
+                                  "scale with ctx/batch/fa and must fit within "
+                                  "margin_mb."
                             )
                         if fits:
                             flags = (_placement_flags(k, L, ub, kv_type)
@@ -450,9 +643,9 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                             shortfall_mb = (vram_needed - vram_cap_bytes) / _MiB
                             notes = (
                                 f"infeasible: resident {resident/_MiB:.0f} MiB + "
-                                f"KV {kv_vram/_MiB:.0f} MiB"
-                                + (f" + draft KV {draft_kv_vram/_MiB:.0f} MiB"
-                                   if draft_kv_vram else "")
+                                f"context cache {ctx_vram/_MiB:.0f} MiB"
+                                + (f" + draft {draft_vram/_MiB:.0f} MiB"
+                                   if draft_vram else "")
                                 + f" (vram-side) + margin "
                                 f"{margin_mb} MiB exceeds cap {vram_cap_mb} MiB by "
                                 f"{shortfall_mb:.0f} MiB"
@@ -469,7 +662,9 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                             "fits": fits,
                             "resident_bytes": resident,
                             "kv_bytes": kv,
+                            "indexer_bytes": idx,
                             "draft_kv_bytes": draft_kv,
+                            "draft_indexer_bytes": draft_idx,
                             "total_bytes": total_bytes,
                             "vram_cap_bytes": vram_cap_bytes,
                             "kv_location": kv_location,

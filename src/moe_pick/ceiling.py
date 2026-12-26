@@ -23,7 +23,7 @@ all previous positions), so long contexts raise the ceiling cost — at
 -c 262144 q8_0 that is ~285 MB/token, comparable to expert traffic.
 """
 
-from .placement import kv_bytes
+from .placement import indexer_bytes, kv_bytes
 
 
 class CeilingError(Exception):
@@ -86,7 +86,10 @@ def active_bytes(model: dict, candidate: dict, *, nkvo: bool = False,
 
     # KV read per decode token = the whole cache up to the current sequence
     # length (attention re-reads all previous positions every token).
-    kv_read = kv_bytes(model, max(seq_len, 1), candidate.get("kv", "q8_0"))
+    # context cache read per token = KV + QSA indexer (r17, probe-verified)
+    kv_type = candidate.get("kv", "q8_0")
+    kv_read = (kv_bytes(model, max(seq_len, 1), kv_type)
+               + indexer_bytes(model, max(seq_len, 1), kv_type))
 
     ram = ram_experts + (kv_read if nkvo else 0)
     vram = vram_experts + shared + attn + output + (0 if nkvo else kv_read)

@@ -24,7 +24,7 @@ def _synthetic_model(next_predict_count: int = 0) -> dict:
     (satisfies the placement head_dim cross-check). GGUF dims convention:
     ne[0] = in features (fastest-varying).
     """
-    tensors = [{"name": "token_embd.weight", "layer": None, "group": "embd",
+    tensors = [{"name": "output.weight", "layer": None, "group": "embd",
                 "ggml_type": "q4_0", "ggml_type_id": 2, "dims": [4096, 32000],
                 "nelements": 4096 * 32000, "n_bytes": 4096 * 32000 // 32 * 18,
                 "shard": 0}]
@@ -449,7 +449,7 @@ class TestCliFitOnly(unittest.TestCase):
 
 
     def test_cpu_tensors_end_to_end(self):
-        # synthetic model: token_embd stem is ~70 MiB; cap 150 MB with
+        # synthetic model: output stem is ~70 MiB; cap 150 MB with
         # margin 0 -> base candidates infeasible (resident ~183 MB),
         # -ot variants fit (resident ~113 MB). min-mb 32 detects the stem.
         argv = ["--model", "/fake/model.gguf", "--vram-cap", "150",
@@ -480,7 +480,7 @@ class TestCliFitOnly(unittest.TestCase):
         for c in ot:
             if c["fits"]:
                 i = c["flags"].index("-ot")
-                self.assertEqual(c["flags"][i + 1], "token_embd=CPU")
+                self.assertEqual(c["flags"][i + 1], "output=CPU")
         # resident reduced by exactly the stem bytes
         pair = {c["ncmoe"]: c for c in ot if c["fits"]}
         base_by_k = {c["ncmoe"]: c for c in base}
@@ -722,14 +722,14 @@ class TestCliFitOnly(unittest.TestCase):
 
 
     def test_calibration_probe_gets_ot_flags(self):
-        # synthetic token_embd stem (~70 MiB) qualifies at min-mb 32;
+        # synthetic output stem (~70 MiB) qualifies at min-mb 32;
         # the probe must receive the same -ot override the candidates get
         rc, out_dir, mock_cal = self._run_bench_auto(
             ["--cpu-tensor-min-mb", "32"])
         self.assertEqual(rc, 0)
         mock_cal.assert_called_once()
         self.assertEqual(mock_cal.call_args.kwargs["ot_flags"],
-                         ["-ot", "token_embd=CPU"])
+                         ["-ot", "output=CPU"])
 
     def test_calibration_probe_no_ot_when_disabled(self):
         rc, out_dir, mock_cal = self._run_bench_auto(["--no-cpu-tensors"])

@@ -38,7 +38,10 @@ Interface 1 (model.json) notes / interpretation decisions:
   keys -> null".
 - `head_dim` is derived: `<arch>.attention.key_length` if present, else
   embedding_length // head_count when both are present and divide evenly,
-  else null.
+  else null. `value_length` carries `<arch>.attention.value_length`
+  (null when absent; consumers fall back to `head_dim` for the V cache).
+- Per-layer array values for attention.head_count/_kv, key_length or
+  value_length raise ModelError at ingest (not modelled; r17).
 - Each tensor record carries `dims` (the GGUF dimension array, ne[0]
   fastest-varying) so consumers can cross-check `head_dim` against
   attention tensor shapes (Interface 1 r3).
@@ -584,6 +587,18 @@ def load_model(path: str) -> dict:
     head_count = metadata.get("attention.head_count")
     head_count_kv = metadata.get("attention.head_count_kv")
     head_dim = metadata.get("attention.key_length")
+    value_length = metadata.get("attention.value_length")
+    # Per-layer array metadata (llama.cpp reads these with get_key_or_arr)
+    # is not modelled: fail loudly at ingest instead of crashing later in
+    # the byte math with a TypeError (review finding, r17).
+    for key in ("attention.head_count", "attention.head_count_kv",
+                "attention.key_length", "attention.value_length"):
+        if isinstance(metadata.get(key), list):
+            raise ModelError(
+                f"per-layer array metadata {key!r} is not supported; "
+                "the placement model assumes uniform attention dimensions "
+                "across layers"
+            )
     if head_dim is None and isinstance(embedding_length, int) \
             and isinstance(head_count, int) and head_count > 0 \
             and embedding_length % head_count == 0:
@@ -626,6 +641,7 @@ def load_model(path: str) -> dict:
         "head_count": head_count,
         "head_count_kv": head_count_kv,
         "head_dim": head_dim,
+        "value_length": value_length,
         "next_predict_count": next_predict,
         "tensors": tensors,
     }

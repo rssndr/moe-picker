@@ -9,7 +9,9 @@ from moe_pick.ceiling import (CeilingError, active_bytes, annotate_candidate,
 def _model():
     """2 layers, 4 experts, top-2, f16 everything for easy hand math.
 
-    Per layer: attn 100 B, routed experts 4 × 50 B = 200 B, shared 30 B.
+    Per layer: attn 100 B (split q 40 / k 30 / v 30 — the k/v tensors make
+    the layer KV-carrying for attention_layers(), r17), routed experts
+    4 × 50 B = 200 B, shared 30 B.
     embd: token_embd 1000 B, output 2000 B. head_count_kv=1, head_dim=4,
     so KV per token per matrix = 4 elems; f16 = 2 B/elem → K+V = 16 B/token/layer.
     """
@@ -19,7 +21,9 @@ def _model():
     ]
     for layer in range(2):
         tensors += [
-            {"name": f"blk.{layer}.attn_q.weight", "layer": layer, "group": "attn", "n_bytes": 100},
+            {"name": f"blk.{layer}.attn_q.weight", "layer": layer, "group": "attn", "n_bytes": 40},
+            {"name": f"blk.{layer}.attn_k.weight", "layer": layer, "group": "attn", "n_bytes": 30},
+            {"name": f"blk.{layer}.attn_v.weight", "layer": layer, "group": "attn", "n_bytes": 30},
             {"name": f"blk.{layer}.ffn_gate_exps.weight", "layer": layer, "group": "expert", "n_bytes": 200},
             {"name": f"blk.{layer}.ffn_up_shexp.weight", "layer": layer, "group": "shared_expert", "n_bytes": 30},
         ]

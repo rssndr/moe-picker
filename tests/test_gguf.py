@@ -426,5 +426,37 @@ class TestFailLoudly(GGUFTestCase):
             load_model(path)
 
 
+class TestR17Metadata(GGUFTestCase):
+    """r17 (external review): per-layer array attention metadata fails
+    loudly at ingest; value_length is surfaced for the V-cache math."""
+
+    def test_per_layer_array_head_count_kv_rejected(self):
+        kv = [(k, [2, 2] if k == "qwen2moe.attention.head_count_kv" else v)
+              for k, v in moe_kv()]
+        path = self.write("model.gguf", build_gguf(MOE_TENSORS, kv))
+        with self.assertRaises(ModelError) as ctx:
+            load_model(path)
+        self.assertIn("per-layer array", str(ctx.exception))
+        self.assertIn("attention.head_count_kv", str(ctx.exception))
+
+    def test_per_layer_array_key_length_rejected(self):
+        kv = moe_kv() + [("qwen2moe.attention.key_length", [64, 64])]
+        path = self.write("model.gguf", build_gguf(MOE_TENSORS, kv))
+        with self.assertRaises(ModelError) as ctx:
+            load_model(path)
+        self.assertIn("per-layer array", str(ctx.exception))
+
+    def test_value_length_surfaced(self):
+        kv = moe_kv() + [("qwen2moe.attention.value_length", 64)]
+        path = self.write("model.gguf", build_gguf(MOE_TENSORS, kv))
+        model = load_model(path)
+        self.assertEqual(model["value_length"], 64)
+
+    def test_value_length_absent_is_none(self):
+        path = self.write("model.gguf", build_gguf(MOE_TENSORS, moe_kv()))
+        model = load_model(path)
+        self.assertIsNone(model["value_length"])
+
+
 if __name__ == "__main__":
     unittest.main()
