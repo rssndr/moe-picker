@@ -38,6 +38,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -105,6 +106,21 @@ class Server:
         """
         cmd = ([self.engine_bin, "-m", self.model_path, "--port", str(self.port)]
                + list(self.base_flags) + list(candidate_flags))
+        # Refuse to spawn when the port is already taken: a foreign server
+        # would answer /health and we would benchmark the WRONG process
+        # under this candidate's flags (external review, r18). The props
+        # identity check below covers the check-then-spawn race.
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                # SO_REUSEADDR: tolerate TIME_WAIT sockets from recent runs
+                # (the server itself sets it); an active LISTEN socket still
+                # fails the bind, which is the foreign-server case we catch.
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("127.0.0.1", self.port))
+        except OSError as e:
+            raise BenchError(
+                f"port {self.port} is already in use ({e}); pass --port "
+                f"with a free port") from e
         try:
             self._log_file = open(log_path, "w")
         except OSError as e:
@@ -125,6 +141,7 @@ class Server:
                         f"llama-server exited early (code {self.proc.returncode}); "
                         f"see {log_path}")
                 if self._health_ok():
+                    self._verify_identity()
                     return time.monotonic() - t0
                 if time.monotonic() >= deadline:
                     raise BenchError(
@@ -169,6 +186,27 @@ class Server:
                 return resp.status == 200
         except Exception:
             return False
+
+    def _verify_identity(self) -> None:
+        """Check the server answering on the port is the one we spawned.
+
+        /health alone cannot distinguish our process from a foreign
+        llama-server already on the port (external review, r18). /props
+        carries model_path; a mismatch means we are talking to the wrong
+        server — stop it and fail loudly. When /props is unreachable the
+        check is skipped (health already answered; logged per-candidate).
+        """
+        try:
+            props = self.props()
+        except BenchError:
+            return
+        mp = props.get("model_path")
+        if mp and os.path.realpath(mp) != os.path.realpath(self.model_path):
+            self.stop()
+            raise BenchError(
+                f"port {self.port} answers with a different model "
+                f"({mp!r} != {self.model_path!r}); refusing to benchmark "
+                f"a foreign server")
 
     def props(self) -> dict:
         """GET /props; returns the parsed JSON object. BenchError on failure."""

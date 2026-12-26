@@ -153,7 +153,8 @@ def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[s
     # auto-offload which cannot be probed). Found via the user's 262k run:
     # with -ot applied the probe still OOMed on the KV alloc because their
     # 1.1.1-dev engine does not auto-offload KV.
-    probe_flags = (["-ngl", "99", "-cmoe"] + list(ot_flags or [])
+    probe_flags = (["-ngl", str(model["block_count"] + 1), "-cmoe"]
+                   + list(ot_flags or [])
                    + (["-nkvo"] if nkvo else []))
     server = Server(engine_bin, model["path"], port=port, base_flags=base_flags)
     try:
@@ -269,6 +270,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hwprobe-bin", default=None, help="hwprobe binary for the machine snapshot")
     p.add_argument("--out-dir", default=None, help="output dir (default run-<timestamp>)")
     p.add_argument("--json", default=None, help="results.jsonl path (default <out-dir>/results.jsonl)")
+    p.add_argument("--no-preflight", action="store_true",
+                   help="skip the pre-flight VRAM measurement (default: load the "
+                        "worst-case fitting candidate once and adjust fit "
+                        "decisions by the measured compute-buffer overhead)")
     p.add_argument("--fit-only", action="store_true",
                    help="enumerate the frontier and write the report without benchmarking")
     p.add_argument("--no-warm", action="store_true",
@@ -303,14 +308,17 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _detect_vram_total_mb(gpu_index: int = 0) -> int:
-    """Total VRAM of GPU `gpu_index` in MiB via nvidia-smi.
+def _detect_vram_mb(gpu_index: int = 0) -> tuple[int, int]:
+    """(total, used) VRAM of GPU `gpu_index` in MiB via nvidia-smi.
 
     Raises BenchError with an actionable message when detection fails —
     the caller then asks for an explicit --vram-cap (never guess).
+    `used` drives the busy-GPU warning (external review, r18): the auto
+    cap subtracts only the reserve, not other processes' usage.
     """
     cmd = ["nvidia-smi", "-i", str(gpu_index),
-           "--query-gpu=memory.total", "--format=csv,noheader,nounits"]
+           "--query-gpu=memory.total,memory.used",
+           "--format=csv,noheader,nounits"]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
     except FileNotFoundError as e:
@@ -318,10 +326,11 @@ def _detect_vram_total_mb(gpu_index: int = 0) -> int:
             "nvidia-smi not found on PATH; pass --vram-cap explicitly") from e
     if res.returncode != 0:
         raise BenchError(
-            f"nvidia-smi memory.total failed: {res.stderr.strip()}; "
+            f"nvidia-smi memory.total,memory.used failed: {res.stderr.strip()}; "
             "pass --vram-cap explicitly")
     try:
-        return int(res.stdout.strip().splitlines()[0])
+        total_s, used_s = res.stdout.strip().splitlines()[0].split(",")
+        return int(total_s), int(used_s)
     except (ValueError, IndexError) as e:
         raise BenchError(
             f"cannot parse nvidia-smi output {res.stdout!r}; "
@@ -340,22 +349,73 @@ def _ram_total_bytes() -> int | None:
     return None
 
 
+def _preflight_vram(engine_bin: str, model: dict, port: int,
+                    base_flags: list[str], candidate: dict,
+                    log_path: str, gpu_index: int = 0) -> dict:
+    """Load the worst-case fitting candidate once; measure actual VRAM (r18).
+
+    The analytic budget folds the compute buffer into margin_mb, but the
+    buffer is large (measured 1.7-3.5 GB at b=2048-4096 on this machine)
+    and grows with ctx/batch/fa — a flat default margin marks configs as
+    fitting that OOM at load (reproduced live: Sage k=29 @32k loaded at
+    7784 MB against a 7680 MB cap). Measure instead of guessing: the
+    overhead (measured VRAM minus baseline minus predicted resident+cache)
+    is applied to every fitting candidate's budget, conservatively, since
+    it was measured at the highest-resident candidate.
+
+    Returns a dict recorded in the run header; load failures degrade to a
+    warning (the bench records OOMs honestly per candidate anyway).
+    """
+    MiB = 1024 ** 2
+    out = {"candidate_id": candidate["id"], "load_ok": False,
+           "measured_vram_mb": None, "baseline_vram_mb": None,
+           "overhead_mb": None, "error": None}
+    try:
+        baseline = _detect_vram_mb(gpu_index)[1]
+    except BenchError:
+        baseline = None
+    out["baseline_vram_mb"] = baseline
+    server = Server(engine_bin, model["path"], port=port, base_flags=base_flags)
+    try:
+        server.start(candidate["flags"], log_path)
+        time.sleep(1.0)  # let allocations settle
+        used = _detect_vram_mb(gpu_index)[1]
+        out["load_ok"] = True
+        out["measured_vram_mb"] = used
+        predicted = (candidate["resident_bytes"] + candidate["kv_bytes"]
+                     + candidate.get("indexer_bytes", 0))
+        if baseline is not None:
+            out["overhead_mb"] = max(
+                0, round(((used - baseline) * MiB - predicted) / MiB))
+    except BenchError as e:
+        out["error"] = str(e)
+    finally:
+        server.stop()
+    return out
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
 
     # Resolve the VRAM cap: explicit flag wins; otherwise auto-detect.
     vram_cap_source = "explicit"
     vram_total_mb = None
+    vram_used_mb = None
     if args.vram_cap is not None:
         vram_cap = args.vram_cap
     else:
         try:
-            vram_total_mb = _detect_vram_total_mb()
+            vram_total_mb, vram_used_mb = _detect_vram_mb()
         except BenchError as e:
             print(f"moe-pick: {e}", file=sys.stderr)
             return 2
         vram_cap = vram_total_mb - args.vram_reserve_mb
         vram_cap_source = "auto"
+        if vram_used_mb > args.vram_reserve_mb:
+            print(f"moe-pick: warning: {vram_used_mb} MB VRAM already in use "
+                  f"by other processes; the auto cap ({vram_cap} MB) does not "
+                  f"account for it — pass --vram-cap explicitly if needed",
+                  file=sys.stderr)
         if vram_cap <= 0:
             print(f"moe-pick: auto VRAM cap {vram_cap} MB (total "
                   f"{vram_total_mb} - reserve {args.vram_reserve_mb}) is not "
@@ -408,6 +468,20 @@ def main(argv=None) -> int:
 
     n_predict = args.n_predict if args.n_predict is not None else BENCH_N_PREDICT
     extra_flags = shlex.split(args.extra_flags)
+
+    # -b (logical batch) caps -ub: n_ubatch = min(n_batch, n_ubatch)
+    # (llama-context.cpp:321). Without -b, ub values above the default
+    # batch (2048) are silently capped — ub=4096 candidates would be
+    # duplicates of ub=2048 and waste benchmark time (external review,
+    # r18). Default: -b max(ub grid), matching real-world usage
+    # (-b 4096 -ub 2048); an explicit -b in --extra-flags wins.
+    batch_size = max(ub_grid)
+    batch_source = "auto-max-ub"
+    if any(f.split("=")[0] in ("-b", "--batch", "--batch-size")
+           for f in extra_flags):
+        batch_size = None
+        batch_source = "extra-flags"
+    batch_flags = [] if batch_size is None else ["-b", str(batch_size)]
 
     # Session page-cache warm: read all shards once before benchmarking so
     # measured runs don't page-fault mid-generation (cold-start bias).
@@ -470,7 +544,7 @@ def main(argv=None) -> int:
             try:
                 bw_ram, calibration = calibrate_bw_ram(
                     engine_bin, model, args.port,
-                    ["-c", str(args.ctx), "-np", "1"] + extra_flags,
+                    ["-c", str(args.ctx), "-np", "1"] + batch_flags + extra_flags,
                     kv_grid[0], n_predict,
                     os.path.join(logs_dir, "calibration.log"),
                     ot_flags=ot_probe_flags, nkvo=probe_nkvo)
@@ -514,7 +588,7 @@ def main(argv=None) -> int:
         "machine": machine,
         "objective": args.objective, "ctx": args.ctx,
         "vram_cap_mb": vram_cap, "vram_cap_source": vram_cap_source,
-        "vram_total_mb": vram_total_mb,
+        "vram_total_mb": vram_total_mb, "vram_used_mb": vram_used_mb,
         "vram_reserve_mb": (args.vram_reserve_mb if vram_cap_source == "auto" else None),
         "nkvo": args.nkvo, "kv_spill": args.kv_spill,
         "cpu_tensors": args.cpu_tensors,
@@ -525,6 +599,7 @@ def main(argv=None) -> int:
         "margin_mb": args.margin_mb, "limit": args.limit,
         "rounds": args.rounds, "order": args.order,
         "bench": {"n_predict": n_predict, "extra_flags": extra_flags,
+                  "batch_size": batch_size, "batch_source": batch_source,
                   "warmup_runs": args.warmup_runs,
                   "page_cache_warm_s": (round(warm_s, 1) if warm_s is not None else None),
                   "bw_ram_gbs": bw_ram, "bw_ram_source": bw_ram_source,
@@ -534,6 +609,72 @@ def main(argv=None) -> int:
                   "prune_by_ceiling": args.prune_by_ceiling,
                   "prune_margin": args.prune_margin},
     }
+    # Pre-flight VRAM measurement (r18): the analytic budget folds the
+    # compute buffer into margin_mb, but the buffer is large and grows
+    # with ctx/batch — measure instead of guessing. Walk fitting
+    # candidates from highest predicted need down (max 3 loads): candidates
+    # that OOM at load are demoted with the measured error; the first
+    # successful load yields the compute-buffer overhead, applied
+    # conservatively to every remaining fitting candidate (it was measured
+    # at the highest-resident one).
+    preflight = None
+    if not args.fit_only and not args.no_preflight \
+            and any(c["fits"] for c in candidates):
+        pf_base = (["-c", str(args.ctx), "-np", "1"] + batch_flags
+                   + (["-nkvo"] if args.nkvo else []) + extra_flags)
+        MiB = 1024 ** 2
+        fitting_sorted = sorted(
+            (c for c in candidates if c["fits"]),
+            key=lambda c: -(c["resident_bytes"] + c["kv_bytes"]
+                            + c.get("indexer_bytes", 0)))
+        attempts = []
+        overhead_mb = None
+        for worst in fitting_sorted[:3]:
+            print(f"moe-pick: pre-flight VRAM check (candidate {worst['id']}, "
+                  f"k={worst['ncmoe']} {worst['spec']})...", file=sys.stderr)
+            pf = _preflight_vram(
+                engine_bin, model, args.port, pf_base, worst,
+                os.path.join(logs_dir, f"preflight-{worst['id']}.log"))
+            attempts.append(pf)
+            if pf["load_ok"]:
+                overhead_mb = pf["overhead_mb"]
+                break
+            worst["fits"] = False
+            worst["flags"] = []
+            worst["notes"] = (worst["notes"] + " " if worst["notes"] else "") + \
+                f"pre-flight: load failed ({pf['error']}) — demoted"
+            print(f"moe-pick: pre-flight: candidate {worst['id']} failed to "
+                  f"load ({pf['error']}) — demoted", file=sys.stderr)
+        preflight = {"attempts": attempts, "overhead_mb": overhead_mb}
+        run_header["preflight"] = preflight
+        if overhead_mb is not None:
+            effective_margin = max(args.margin_mb, overhead_mb)
+            if effective_margin > args.margin_mb:
+                print(f"moe-pick: pre-flight measured {overhead_mb} MB VRAM "
+                      f"overhead (compute buffers) > margin {args.margin_mb} MB "
+                      f"— adjusting fit decisions", file=sys.stderr)
+            cap_bytes = vram_cap * MiB
+            for c in candidates:
+                if not c["fits"]:
+                    continue
+                cache = c["kv_bytes"] + c.get("indexer_bytes", 0)
+                if c["resident_bytes"] + cache + effective_margin * MiB \
+                        > cap_bytes:
+                    c["fits"] = False
+                    c["flags"] = []
+                    c["notes"] = (c["notes"] + " " if c["notes"] else "") + \
+                        (f"pre-flight: measured overhead {overhead_mb} MB "
+                         f"(compute buffers) exceeds margin {args.margin_mb} MB; "
+                         f"adjusted need exceeds cap")
+        elif attempts:
+            print(f"moe-pick: warning: all pre-flight loads failed; analytic "
+                  f"fit decisions kept for the rest — raise --margin-mb if "
+                  f"visits OOM", file=sys.stderr)
+        n_fit = sum(1 for c in candidates if c["fits"])
+        if attempts:
+            print(f"moe-pick: {n_fit}/{len(candidates)} candidates fit after "
+                  f"pre-flight adjustment", file=sys.stderr)
+
     with open(results_path, "w", encoding="utf-8") as f:
         f.write(json.dumps(run_header) + "\n")
         for c in candidates:
@@ -552,7 +693,7 @@ def main(argv=None) -> int:
         if args.prefill_file:
             with open(args.prefill_file, encoding="utf-8") as f:
                 prefill_prompt = f.read()
-        base_flags = (["-c", str(args.ctx), "-np", "1"]
+        base_flags = (["-c", str(args.ctx), "-np", "1"] + batch_flags
                       + (["-nkvo"] if args.nkvo else []) + extra_flags)
         by_id = {c["id"]: c for c in candidates}
         plan = make_order([c["id"] for c in feasible], strategy=args.order,

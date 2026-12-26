@@ -214,9 +214,56 @@ class TestServerStart(unittest.TestCase):
                                "8181", "-c", "32764", "-ngl", "99", "-ncmoe",
                                "24"])
         self.assertEqual(popen.call_args.kwargs["stderr"], bench.subprocess.STDOUT)
-        # health polled on the fixed port
-        self.assertEqual(urlopen.call_args[0][0],
-                         "http://127.0.0.1:8181/health")
+        # health polled on the fixed port (props identity check follows)
+        urls = [c[0][0] for c in urlopen.call_args_list]
+        self.assertIn("http://127.0.0.1:8181/health", urls)
+
+    def test_start_port_in_use_raises(self):
+        # r18: a foreign server on the port must not be benchmarked
+        import socket as sock_mod
+        blocker = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        self.addCleanup(blocker.close)
+        port = blocker.getsockname()[1]
+        proc = mock.MagicMock()
+        proc.poll.return_value = None
+        with mock.patch("subprocess.Popen", return_value=proc) as popen:
+            server = Server("/fake/bin", "/models/m.gguf", port=port)
+            with self.assertRaises(bench.BenchError) as ctx:
+                server.start([], self.log_path)
+        self.assertIn("already in use", str(ctx.exception))
+        popen.assert_not_called()  # never spawned
+
+    def test_start_foreign_server_identity_mismatch_raises(self):
+        # r18: /health answers but /props shows a different model
+        def fake_urlopen(url, timeout=None):
+            if url.endswith("/health"):
+                return fake_response({"status": "ok"})
+            return fake_response({"model_path": "/models/OTHER.gguf"})
+        proc = mock.MagicMock()
+        proc.poll.return_value = None
+        with mock.patch("subprocess.Popen", return_value=proc), \
+             mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            server = Server("/fake/bin", "/models/m.gguf", port=8181)
+            with self.assertRaises(bench.BenchError) as ctx:
+                server.start([], self.log_path)
+        self.assertIn("different model", str(ctx.exception))
+        proc.terminate.assert_called()  # foreign server stopped
+
+    def test_start_identity_match_ok(self):
+        def fake_urlopen(url, timeout=None):
+            if url.endswith("/health"):
+                return fake_response({"status": "ok"})
+            return fake_response({"model_path": "/models/m.gguf"})
+        proc = mock.MagicMock()
+        proc.poll.return_value = None
+        with mock.patch("subprocess.Popen", return_value=proc), \
+             mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            server = Server("/fake/bin", "/models/m.gguf", port=8181)
+            load_s = server.start([], self.log_path)
+            server.stop()
+        self.assertIsInstance(load_s, float)
 
     def test_engine_bin_directory_is_joined_with_llama_server(self):
         with tempfile.TemporaryDirectory() as bindir:

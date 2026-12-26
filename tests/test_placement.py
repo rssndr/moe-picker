@@ -281,7 +281,7 @@ class TestEnumerateCandidates(unittest.TestCase):
         c0 = cands[0]  # k=0
         self.assertEqual(c0["ncmoe"], 0)
         self.assertEqual(c0["flags"],
-                         ["-ngl", "99", "-ub", "256",
+                         ["-ngl", "5", "-ub", "256",
                           "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"])
 
     def test_canonical_flags_k_mid(self):
@@ -291,7 +291,7 @@ class TestEnumerateCandidates(unittest.TestCase):
         c2 = cands[2]  # k=2 (0<k<L)
         self.assertEqual(c2["ncmoe"], 2)
         self.assertEqual(c2["flags"],
-                         ["-ngl", "99", "-ncmoe", "2", "-ub", "256",
+                         ["-ngl", "5", "-ncmoe", "2", "-ub", "256",
                           "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"])
 
     def test_canonical_flags_k_eq_L(self):
@@ -301,8 +301,21 @@ class TestEnumerateCandidates(unittest.TestCase):
         cL = cands[4]  # k=L=4
         self.assertEqual(cL["ncmoe"], 4)
         self.assertEqual(cL["flags"],
-                         ["-ngl", "99", "-cmoe", "-ub", "256",
+                         ["-ngl", "5", "-cmoe", "-ub", "256",
                           "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"])
+
+    def test_ngl_scales_with_block_count(self):
+        # r18: -ngl is L+1, not a fixed 99 — a >99-layer model would
+        # silently keep layers on CPU with a fixed value
+        m = make_model(L=4)
+        c = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                 ub_grid=[256], kv_grid=["f16"])[0]
+        self.assertEqual(c["flags"][1], "5")
+        m = make_model(L=150)
+        c = enumerate_candidates(m, vram_cap_mb=10**9, ctx=1024,
+                                 ub_grid=[256], kv_grid=["f16"])[0]
+        self.assertEqual(c["flags"][1], "151")
+        self.assertEqual(c["ngl"], 151)
 
     def test_infeasible_emitted_with_empty_flags_and_notes(self):
         m = make_model(L=4, attn_bytes=1000, expert_bytes=5000, embd_bytes=2000)
@@ -324,7 +337,7 @@ class TestEnumerateCandidates(unittest.TestCase):
                       "resident_bytes", "kv_bytes", "total_bytes",
                       "vram_cap_bytes", "kv_location", "flags", "notes"):
             self.assertIn(field, c)
-        self.assertEqual(c["ngl"], 99)
+        self.assertEqual(c["ngl"], 5)  # L+1
         self.assertEqual(c["ub"], 256)
         self.assertEqual(c["kv"], "q8_0")
         self.assertEqual(c["ctx"], 1024)
@@ -508,7 +521,7 @@ class TestSpecGrid(unittest.TestCase):
         by = {(c["ncmoe"], c["spec"]): c for c in cands}
         off = by[(2, "off")]
         spec = by[(2, "mtp3cpu")]
-        self.assertEqual(off["flags"], ["-ngl", "99", "-ncmoe", "2", "-ub", "512",
+        self.assertEqual(off["flags"], ["-ngl", "5", "-ncmoe", "2", "-ub", "512",
                                         "--cache-type-k", "f16", "--cache-type-v", "f16"])
         self.assertEqual(spec["flags"][-5:], SPEC_VARIANTS["mtp3cpu"])
         self.assertIn("--spec-draft-cpu-moe", spec["flags"])

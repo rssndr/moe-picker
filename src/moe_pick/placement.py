@@ -97,8 +97,6 @@ _KV_TYPES = {
     "q5_1":    (32, 24),
 }
 
-# Canonical -ngl value: large enough to offload all layers of any v0 model.
-_NGL = 99
 
 
 class PlacementError(Exception):
@@ -405,19 +403,25 @@ binary's --help (10015): --spec-type draft-mtp, --spec-draft-n-max N,
 def _placement_flags(k: int, L: int, ub: int, kv_type: str) -> list[str]:
     """Canonical flag list for ncmoe=k (verified against arg.cpp).
 
-    k=0   -> -ngl 99 only (all experts on GPU)
-    0<k<L -> -ngl 99 -ncmoe k (first k layers' experts on CPU)
-    k=L   -> -ngl 99 -cmoe (all experts on CPU)
+    k=0   -> -ngl L+1 only (all experts on GPU)
+    0<k<L -> -ngl L+1 -ncmoe k (first k layers' experts on CPU)
+    k=L   -> -ngl L+1 -cmoe (all experts on CPU)
+
+    -ngl is L+1 (r18): the engine caps n_gpu_layers at n_layer_all+1
+    anyway (llama-model.cpp act_gpu_layers), so L+1 means "all layers"
+    for any model size — a fixed value like 99 would silently leave
+    layers on CPU for models with more than 99 blocks.
 
     -nkvo is a run-level base flag added by cli, NOT part of the
     per-candidate flags.
     """
+    ngl = str(L + 1)
     if k == 0:
-        flags = ["-ngl", str(_NGL)]
+        flags = ["-ngl", ngl]
     elif k == L:
-        flags = ["-ngl", str(_NGL), "-cmoe"]
+        flags = ["-ngl", ngl, "-cmoe"]
     else:
-        flags = ["-ngl", str(_NGL), "-ncmoe", str(k)]
+        flags = ["-ngl", ngl, "-ncmoe", str(k)]
     flags += ["-ub", str(ub), "--cache-type-k", kv_type, "--cache-type-v", kv_type]
     return flags
 
@@ -653,7 +657,7 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                         candidates.append({
                             "id": cid,
                             "ncmoe": k,
-                            "ngl": _NGL,
+                            "ngl": L + 1,
                             "ub": ub,
                             "kv": kv_type,
                             "spec": variant,

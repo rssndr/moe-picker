@@ -58,6 +58,18 @@ def _synthetic_model(next_predict_count: int = 0) -> dict:
 
 
 class TestCliFitOnly(unittest.TestCase):
+    def setUp(self):
+        # r18: the pre-flight VRAM check loads a real server and sleeps;
+        # mock it out for all cli tests (dedicated preflight tests patch
+        # it explicitly)
+        patcher = mock.patch.object(
+            cli, "_preflight_vram",
+            return_value={"candidate_id": 1, "load_ok": True,
+                          "measured_vram_mb": 100, "baseline_vram_mb": 19,
+                          "overhead_mb": 0, "error": None})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _run(self, extra_args, model=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -132,6 +144,7 @@ class TestCliFitOnly(unittest.TestCase):
         _, kwargs = MockServer.call_args
         self.assertIn("-fa", kwargs["base_flags"])
         self.assertIn("4096", kwargs["base_flags"])
+
         with open(os.path.join(tmp.name, "results.jsonl")) as f:
             header = json.loads(f.readline())
         self.assertEqual(header["margin_mb"], 256)
@@ -140,6 +153,86 @@ class TestCliFitOnly(unittest.TestCase):
         self.assertEqual(header["bench"]["page_cache_warm_s"], 12.3)
         self.assertEqual(header["rounds"], 1)
         self.assertEqual(header["limit"], 1)
+
+    def test_batch_flag_defaults_to_max_ub(self):
+        # r18: -ub is capped by -b (llama-context.cpp:321); the picker
+        # passes -b max(ub grid) so ub candidates are never silently capped
+        captured = {}
+
+        def fake_run_candidate(server, cand, *a, **kw):
+            captured["base_flags"] = server.base_flags
+            return []
+
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "7750",
+                "--ctx", "4096", "--ub", "1024 2048 4096", "--kv", "q8_0",
+                "--limit", "1", "--runs", "1", "--rounds", "1",
+                "--cooldown", "0", "--no-warm", "--no-calibrate-bandwidth"]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "_engine_supports_spec", return_value=False), \
+             mock.patch.object(cli, "Server") as MockServer, \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "run_candidate", side_effect=fake_run_candidate):
+            MockServer.return_value.base_flags = None
+            def server_ctor(engine_bin, model_path, port=8181, base_flags=None):
+                m = mock.MagicMock()
+                m.base_flags = base_flags
+                return m
+            MockServer.side_effect = server_ctor
+            rc = cli.main(argv + ["--out-dir", tmp.name])
+        self.assertEqual(rc, 0)
+        bf = captured["base_flags"]
+        i = bf.index("-b")
+        self.assertEqual(bf[i + 1], "4096")  # max of the ub grid
+        with open(os.path.join(tmp.name, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["bench"]["batch_size"], 4096)
+        self.assertEqual(header["bench"]["batch_source"], "auto-max-ub")
+
+    def test_batch_flag_explicit_extra_flags_win(self):
+        # an explicit -b in --extra-flags overrides the auto default
+        captured = {}
+
+        def fake_run_candidate(server, cand, *a, **kw):
+            captured["base_flags"] = server.base_flags
+            return []
+
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "7750",
+                "--ctx", "4096", "--ub", "1024 2048", "--kv", "q8_0",
+                "--extra-flags", "-b 8192 -fa on",
+                "--limit", "1", "--runs", "1", "--rounds", "1",
+                "--cooldown", "0", "--no-warm", "--no-calibrate-bandwidth"]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "_engine_supports_spec", return_value=False), \
+             mock.patch.object(cli, "Server") as MockServer, \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "run_candidate", side_effect=fake_run_candidate):
+            def server_ctor(engine_bin, model_path, port=8181, base_flags=None):
+                m = mock.MagicMock()
+                m.base_flags = base_flags
+                return m
+            MockServer.side_effect = server_ctor
+            rc = cli.main(argv + ["--out-dir", tmp.name])
+        self.assertEqual(rc, 0)
+        bf = captured["base_flags"]
+        # exactly one -b, from extra-flags (8192), not the auto 2048
+        self.assertEqual(bf.count("-b"), 1)
+        self.assertEqual(bf[bf.index("-b") + 1], "8192")
+        with open(os.path.join(tmp.name, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertIsNone(header["bench"]["batch_size"])
+        self.assertEqual(header["bench"]["batch_source"], "extra-flags")
 
     def test_no_warm_skips_page_cache_warm(self):
         tmp = tempfile.TemporaryDirectory()
@@ -499,14 +592,14 @@ class TestCliFitOnly(unittest.TestCase):
              mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
              mock.patch.object(cli, "_engine_version", return_value="v-test"), \
              mock.patch.object(cli, "_machine_snapshot", return_value=None), \
-             mock.patch.object(cli, "_detect_vram_total_mb",
+             mock.patch.object(cli, "_detect_vram_mb",
                                side_effect=detect) as mock_detect:
             rc = cli.main(argv)
         return rc, tmp.name, mock_detect
 
     def test_vram_cap_auto_default(self):
         rc, out_dir, mock_detect = self._run_without_cap(
-            [], detect=lambda: 7839)
+            [], detect=lambda: (7839, 19))
         self.assertEqual(rc, 0)
         mock_detect.assert_called_once()
         with open(os.path.join(out_dir, "results.jsonl")) as f:
@@ -514,13 +607,14 @@ class TestCliFitOnly(unittest.TestCase):
         self.assertEqual(header["vram_cap_mb"], 7839 - 512)
         self.assertEqual(header["vram_cap_source"], "auto")
         self.assertEqual(header["vram_total_mb"], 7839)
+        self.assertEqual(header["vram_used_mb"], 19)
         self.assertEqual(header["vram_reserve_mb"], 512)
         with open(os.path.join(out_dir, "report.md")) as f:
             self.assertIn("(auto: total 7839 MB - reserve 512 MB)", f.read())
 
     def test_vram_cap_auto_custom_reserve(self):
         rc, out_dir, _ = self._run_without_cap(
-            ["--vram-reserve-mb", "256"], detect=lambda: 7839)
+            ["--vram-reserve-mb", "256"], detect=lambda: (7839, 19))
         self.assertEqual(rc, 0)
         with open(os.path.join(out_dir, "results.jsonl")) as f:
             header = json.loads(f.readline())
@@ -529,7 +623,7 @@ class TestCliFitOnly(unittest.TestCase):
 
     def test_vram_cap_explicit_skips_detection(self):
         rc, out_dir, mock_detect = self._run_without_cap(
-            ["--vram-cap", "7750"], detect=lambda: 7839)
+            ["--vram-cap", "7750"], detect=lambda: (7839, 19))
         self.assertEqual(rc, 0)
         mock_detect.assert_not_called()
         with open(os.path.join(out_dir, "results.jsonl")) as f:
@@ -537,6 +631,7 @@ class TestCliFitOnly(unittest.TestCase):
         self.assertEqual(header["vram_cap_mb"], 7750)
         self.assertEqual(header["vram_cap_source"], "explicit")
         self.assertIsNone(header["vram_total_mb"])
+        self.assertIsNone(header["vram_used_mb"])
 
     def test_vram_cap_detection_failure_returns_2(self):
         from moe_pick.bench import BenchError
@@ -544,21 +639,42 @@ class TestCliFitOnly(unittest.TestCase):
             [], detect=mock.Mock(side_effect=BenchError("nvidia-smi not found")))
         self.assertEqual(rc, 2)
 
-    def test_detect_vram_total_mb_parses_nvidia_smi(self):
+    def test_detect_vram_mb_parses_nvidia_smi(self):
         with mock.patch.object(cli.subprocess, "run") as mock_run:
             mock_run.return_value = mock.Mock(
-                returncode=0, stdout="7839\n", stderr="")
-            self.assertEqual(cli._detect_vram_total_mb(), 7839)
+                returncode=0, stdout="7839, 411\n", stderr="")
+            self.assertEqual(cli._detect_vram_mb(), (7839, 411))
             cmd = mock_run.call_args[0][0]
-            self.assertTrue(any("memory.total" in c for c in cmd))
+            self.assertTrue(any("memory.total,memory.used" in c for c in cmd))
 
-    def test_detect_vram_total_mb_failure_message(self):
+    def test_detect_vram_mb_failure_message(self):
         from moe_pick.bench import BenchError
         with mock.patch.object(cli.subprocess, "run") as mock_run:
             mock_run.return_value = mock.Mock(returncode=1, stdout="", stderr="boom")
             with self.assertRaises(BenchError) as ctx:
-                cli._detect_vram_total_mb()
+                cli._detect_vram_mb()
             self.assertIn("--vram-cap explicitly", str(ctx.exception))
+
+    def test_vram_busy_warning_when_used_exceeds_reserve(self):
+        # r18: auto cap ignores other processes' VRAM usage — warn
+        import io
+        from contextlib import redirect_stderr
+        err = io.StringIO()
+        with mock.patch.object(cli, "_detect_vram_mb", return_value=(8192, 3000)), \
+             mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "enumerate_candidates", return_value=[]), \
+             mock.patch.object(cli, "_resolve_engine_bin", return_value="/bin/true"), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc"), \
+             mock.patch.object(cli, "_engine_version", return_value="v"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "_engine_supports_spec", return_value=False), \
+             redirect_stderr(err):
+            rc = cli.main(["--model", "/fake.gguf", "--ctx", "4096",
+                           "--fit-only", "--out-dir", tempfile.mkdtemp()])
+        self.assertEqual(rc, 0)
+        self.assertIn("already in use", err.getvalue())
+        self.assertIn("3000 MB", err.getvalue())
 
 
     def _run_auto(self, extra_args, model=None, spec_support=True,
@@ -574,7 +690,7 @@ class TestCliFitOnly(unittest.TestCase):
              mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
              mock.patch.object(cli, "_engine_version", return_value="v-test"), \
              mock.patch.object(cli, "_machine_snapshot", return_value=None), \
-             mock.patch.object(cli, "_detect_vram_total_mb", return_value=8192), \
+             mock.patch.object(cli, "_detect_vram_mb", return_value=(8192, 19)), \
              mock.patch.object(cli, "_engine_supports_spec",
                                return_value=spec_support) as mock_spec, \
              mock.patch.object(cli, "calibrate_bw_ram",
@@ -667,7 +783,7 @@ class TestCliFitOnly(unittest.TestCase):
              mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
              mock.patch.object(cli, "_engine_version", return_value="v-test"), \
              mock.patch.object(cli, "_machine_snapshot", return_value=None), \
-             mock.patch.object(cli, "_detect_vram_total_mb", return_value=8192), \
+             mock.patch.object(cli, "_detect_vram_mb", return_value=(8192, 19)), \
              mock.patch.object(cli, "_engine_supports_spec", return_value=False), \
              mock.patch.object(cli, "Server"), \
              mock.patch.object(cli, "ClockSampler"), \
@@ -753,7 +869,7 @@ class TestCliFitOnly(unittest.TestCase):
              mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
              mock.patch.object(cli, "_engine_version", return_value="v-test"), \
              mock.patch.object(cli, "_machine_snapshot", return_value=None), \
-             mock.patch.object(cli, "_detect_vram_total_mb", return_value=8192), \
+             mock.patch.object(cli, "_detect_vram_mb", return_value=(8192, 19)), \
              mock.patch.object(cli, "_engine_supports_spec", return_value=False), \
              mock.patch.object(cli, "Server"), \
              mock.patch.object(cli, "ClockSampler"), \
@@ -867,6 +983,115 @@ class TestCliFitOnly(unittest.TestCase):
         total = cli._ram_total_bytes()
         self.assertIsNotNone(total)
         self.assertGreater(total, 1 * 1024 ** 3)
+    def test_preflight_demotes_candidates_over_measured_overhead(self):
+        # r18: measured compute-buffer overhead above the margin demotes
+        # analytically-fitting candidates whose adjusted need exceeds cap
+        fake_pf = {"candidate_id": 1, "load_ok": True, "measured_vram_mb": 7000,
+                   "baseline_vram_mb": 19, "overhead_mb": 2000, "error": None}
+        # synthetic model: analytic need ~730 MB (fits under 1500 with margin
+        # 512); with the measured 2000 MB overhead the adjusted need ~2200 MB
+        # exceeds the cap -> demoted
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "1500",
+                "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
+                "--margin-mb", "512", "--limit", "50", "--runs", "1",
+                "--rounds", "1", "--cooldown", "0", "--no-warm",
+                "--no-calibrate-bandwidth"]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        record = {"kind": "measure", "candidate_id": 1, "order": None,
+                  "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
+                  "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
+                  "clock_avg_mhz": 1000.0, "throttle": False, "error": None}
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "_engine_supports_spec", return_value=False), \
+             mock.patch.object(cli, "_preflight_vram", return_value=fake_pf), \
+             mock.patch.object(cli, "Server"), \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "run_candidate", return_value=[dict(record)]):
+            rc = cli.main(argv + ["--out-dir", tmp.name])
+        self.assertEqual(rc, 0)
+        with open(os.path.join(tmp.name, "results.jsonl")) as f:
+            records = [json.loads(l) for l in f if l.strip()]
+        header = records[0]
+        self.assertEqual(header["preflight"]["overhead_mb"], 2000)
+        cands = [r for r in records if r["kind"] == "candidate"]
+        demoted = [c for c in cands if not c["fits"] and "pre-flight" in c["notes"]]
+        self.assertTrue(demoted)
+        # every remaining fit respects resident+cache+2000 <= 1500
+        for c in cands:
+            if c["fits"]:
+                need = (c["resident_bytes"] + c["kv_bytes"]
+                        + c.get("indexer_bytes", 0)) / 1024 ** 2 + 2000
+                self.assertLessEqual(need, 1500)
+
+    def test_preflight_load_failure_keeps_analytic_fits_with_warning(self):
+        import io
+        from contextlib import redirect_stderr
+        fake_pf = {"candidate_id": 1, "load_ok": False, "measured_vram_mb": None,
+                   "baseline_vram_mb": 19, "overhead_mb": None, "error": "OOM"}
+        err = io.StringIO()
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "7750",
+                "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
+                "--limit", "1", "--runs", "1", "--rounds", "1",
+                "--cooldown", "0", "--no-warm", "--no-calibrate-bandwidth"]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        record = {"kind": "measure", "candidate_id": 1, "order": None,
+                  "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
+                  "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
+                  "clock_avg_mhz": 1000.0, "throttle": False, "error": None}
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "_engine_supports_spec", return_value=False), \
+             mock.patch.object(cli, "_preflight_vram", return_value=fake_pf), \
+             mock.patch.object(cli, "Server"), \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "run_candidate", return_value=[dict(record)]), \
+             redirect_stderr(err):
+            rc = cli.main(argv + ["--out-dir", tmp.name])
+        self.assertEqual(rc, 0)
+        self.assertIn("pre-flight load", err.getvalue())
+        self.assertIn("warning", err.getvalue())
+
+    def test_no_preflight_flag_skips(self):
+        called = []
+        def fake_pf(*a, **kw):
+            called.append(True)
+            return {"candidate_id": 1, "load_ok": False, "measured_vram_mb": None,
+                    "baseline_vram_mb": None, "overhead_mb": None, "error": "x"}
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "7750",
+                "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
+                "--limit", "1", "--runs", "1", "--rounds", "1",
+                "--cooldown", "0", "--no-warm", "--no-calibrate-bandwidth",
+                "--no-preflight"]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        record = {"kind": "measure", "candidate_id": 1, "order": None,
+                  "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
+                  "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
+                  "clock_avg_mhz": 1000.0, "throttle": False, "error": None}
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "_engine_supports_spec", return_value=False), \
+             mock.patch.object(cli, "_preflight_vram", side_effect=fake_pf), \
+             mock.patch.object(cli, "Server"), \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "run_candidate", return_value=[dict(record)]):
+            rc = cli.main(argv + ["--out-dir", tmp.name])
+        self.assertEqual(rc, 0)
+        self.assertEqual(called, [])
+
+
 
 if __name__ == "__main__":
     unittest.main()
