@@ -267,11 +267,45 @@ def _placement_flags(k: int, L: int, ub: int, kv_type: str) -> list[str]:
     return flags
 
 
+def find_cpu_tensor_stems(model: dict, min_bytes: int) -> list[dict]:
+    """Large always-resident global tensors worth offering as -ot CPU variants.
+
+    Considers global tensors (layer is None) in the embd/other groups —
+    the tensors every decode step needs and no -ngl/-ncmoe flag moves.
+    Grouped by name stem (trailing .weight/.bias stripped); stems whose
+    total bytes reach min_bytes are returned, largest first, as
+    {"stem", "pattern", "bytes"}. The pattern relies on regex_search
+    semantics (verified src/llama-model-loader.cpp:1393 in llama.cpp:
+    std::regex_search(tensor_name, pattern)), so the bare stem matches
+    '<stem>.weight' — the same form as a hand-written
+    '-ot per_layer_token_embd=CPU'.
+
+    Per-layer tensors are deliberately out of scope (offloading e.g. all
+    attention would change decode fundamentally; that is a different
+    feature). Combinations of multiple stems are not enumerated.
+    """
+    stems = {}
+    for t in model["tensors"]:
+        if t.get("layer") is not None or t["group"] not in ("embd", "other"):
+            continue
+        stem = t["name"]
+        for suffix in (".weight", ".bias"):
+            if stem.endswith(suffix):
+                stem = stem[: -len(suffix)]
+                break
+        entry = stems.setdefault(stem, {"stem": stem, "pattern": stem, "bytes": 0})
+        entry["bytes"] += t["n_bytes"]
+    return sorted((e for e in stems.values() if e["bytes"] >= min_bytes),
+                  key=lambda e: -e["bytes"])
+
+
 def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                          ub_grid: list[int], kv_grid: list[str],
                          nkvo: bool = False, margin_mb: int = 512,
                          spec_grid: list[str] | None = None,
-                         kv_spill: bool = False) -> list[dict]:
+                         kv_spill: bool = False,
+                         cpu_tensors: bool = False,
+                         cpu_tensor_min_bytes: int = 512 * 1024 ** 2) -> list[dict]:
     """Enumerate the ncmoe × ub × KV (× spec) frontier per V0-BUILD.md Interface 2.
 
     Emits every candidate (feasible or not) with canonical flags.
@@ -314,6 +348,16 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
     without auto-offload OOM at load. Note load-time VRAM need on such
     engines is resident + compute buffers (which scale with ctx/batch/fa
     and can reach ~4 GiB at -c 262144 -b 4096), NOT the KV size.
+
+    cpu_tensors (opt-in, v2.3): auto-detect large always-resident global
+    tensors (find_cpu_tensor_stems, >= cpu_tensor_min_bytes) and emit one
+    extra variant per stem with '-ot <stem>=CPU' flags and the stem's
+    exact bytes subtracted from the resident base — e.g. Qwen4's 10.73 GiB
+    per_layer_token_embd, which no -ngl/-ncmoe flag moves. Off by default.
+    Per-token RAM reads for embedding lookups (one row per token) are
+    negligible next to expert streaming, so ceiling annotation is
+    unaffected; RAM capacity itself is not modeled. Combinations of
+    multiple stems are not enumerated.
     """
     _validate_model(model)
     spec_grid = list(spec_grid) if spec_grid else ["off"]
@@ -345,6 +389,11 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
     for k in range(L - 1, -1, -1):
         suffix_expert[k] = suffix_expert[k + 1] + expert[k]
 
+    # [None] = base variant; each detected stem adds a '-ot <stem>=CPU'
+    # variant innermost in the grid.
+    cpu_stems = ([None] + find_cpu_tensor_stems(model, cpu_tensor_min_bytes)
+                 if cpu_tensors else [None])
+
     candidates = []
     cid = 0
     for k in range(L + 1):
@@ -356,68 +405,75 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                 # the VRAM budget.
                 kv_vram = 0 if nkvo else kv
                 for variant in spec_grid:
-                    cid += 1
-                    draft_kv = (kv_bytes(model, ctx, kv_type,
-                                         n_layers=n_draft_layers)
-                                if variant != "off" else 0)
-                    draft_kv_vram = 0 if nkvo else draft_kv
-                    total_bytes = resident_bytes + kv + draft_kv
-                    vram_needed = (resident_bytes + kv_vram + draft_kv_vram
-                                   + margin_bytes)
-                    fits = vram_needed <= vram_cap_bytes
-                    kv_location = "cpu" if nkvo else "vram"
-                    notes = ""
-                    if not fits and kv_spill and not nkvo and \
-                            resident_bytes + margin_bytes <= vram_cap_bytes:
-                        # Weights + margin fit; only the KV cache overflows
-                        # VRAM. Engines with auto-KV-offload (verified on the
-                        # distro build 10015: VRAM stays flat during generation
-                        # at -c 262144, KV writes land in RAM) load this config
-                        # with the KV cache in system RAM. Opt-in because
-                        # engines without auto-offload OOM at load — bench
-                        # records such failures honestly as error records.
-                        fits = True
-                        kv_location = "ram-spill"
-                        notes = (
-                            f"KV {kv_vram/_MiB:.0f} MiB"
-                            + (f" + draft KV {draft_kv_vram/_MiB:.0f} MiB"
-                               if draft_kv_vram else "")
-                            + " exceeds VRAM headroom; loads with KV in RAM on "
-                              "engines with auto-KV-offload (verified on distro "
-                              "10015). Compute buffers scale with ctx/batch/fa "
-                              "and must fit within margin_mb."
-                        )
-                    if fits:
-                        flags = (_placement_flags(k, L, ub, kv_type)
-                                 + SPEC_VARIANTS[variant])
-                    else:
-                        flags = []
-                        shortfall_mb = (vram_needed - vram_cap_bytes) / _MiB
-                        notes = (
-                            f"infeasible: resident {resident_bytes/_MiB:.0f} MiB + "
-                            f"KV {kv_vram/_MiB:.0f} MiB"
-                            + (f" + draft KV {draft_kv_vram/_MiB:.0f} MiB"
-                               if draft_kv_vram else "")
-                            + f" (vram-side) + margin "
-                            f"{margin_mb} MiB exceeds cap {vram_cap_mb} MiB by "
-                            f"{shortfall_mb:.0f} MiB"
-                        )
-                    candidates.append({
-                        "id": cid,
-                        "ncmoe": k,
-                        "ngl": _NGL,
-                        "ub": ub,
-                        "kv": kv_type,
-                        "spec": variant,
-                        "ctx": ctx,
-                        "fits": fits,
-                        "resident_bytes": resident_bytes,
-                        "kv_bytes": kv,
-                        "draft_kv_bytes": draft_kv,
-                        "total_bytes": total_bytes,
-                        "vram_cap_bytes": vram_cap_bytes,
-                        "kv_location": kv_location,
-                        "flags": flags,
-                        "notes": notes,
-                    })
+                    for stem in cpu_stems:
+                        cid += 1
+                        stem_bytes = stem["bytes"] if stem else 0
+                        # resident with the stem's tensors moved to CPU (-ot)
+                        resident = resident_bytes - stem_bytes
+                        draft_kv = (kv_bytes(model, ctx, kv_type,
+                                             n_layers=n_draft_layers)
+                                    if variant != "off" else 0)
+                        draft_kv_vram = 0 if nkvo else draft_kv
+                        total_bytes = resident_bytes + kv + draft_kv
+                        vram_needed = (resident + kv_vram + draft_kv_vram
+                                       + margin_bytes)
+                        fits = vram_needed <= vram_cap_bytes
+                        kv_location = "cpu" if nkvo else "vram"
+                        notes = ""
+                        if not fits and kv_spill and not nkvo and \
+                                resident + margin_bytes <= vram_cap_bytes:
+                            # Weights + margin fit; only the KV cache overflows
+                            # VRAM. Engines with auto-KV-offload (verified on the
+                            # distro build 10015: VRAM stays flat during generation
+                            # at -c 262144, KV writes land in RAM) load this config
+                            # with the KV cache in system RAM. Opt-in because
+                            # engines without auto-offload OOM at load — bench
+                            # records such failures honestly as error records.
+                            fits = True
+                            kv_location = "ram-spill"
+                            notes = (
+                                f"KV {kv_vram/_MiB:.0f} MiB"
+                                + (f" + draft KV {draft_kv_vram/_MiB:.0f} MiB"
+                                   if draft_kv_vram else "")
+                                + " exceeds VRAM headroom; loads with KV in RAM on "
+                                  "engines with auto-KV-offload (verified on distro "
+                                  "10015). Compute buffers scale with ctx/batch/fa "
+                                  "and must fit within margin_mb."
+                            )
+                        if fits:
+                            flags = (_placement_flags(k, L, ub, kv_type)
+                                     + SPEC_VARIANTS[variant])
+                            if stem:
+                                flags += ["-ot", f"{stem['pattern']}=CPU"]
+                        else:
+                            flags = []
+                            shortfall_mb = (vram_needed - vram_cap_bytes) / _MiB
+                            notes = (
+                                f"infeasible: resident {resident/_MiB:.0f} MiB + "
+                                f"KV {kv_vram/_MiB:.0f} MiB"
+                                + (f" + draft KV {draft_kv_vram/_MiB:.0f} MiB"
+                                   if draft_kv_vram else "")
+                                + f" (vram-side) + margin "
+                                f"{margin_mb} MiB exceeds cap {vram_cap_mb} MiB by "
+                                f"{shortfall_mb:.0f} MiB"
+                            )
+                        candidates.append({
+                            "id": cid,
+                            "ncmoe": k,
+                            "ngl": _NGL,
+                            "ub": ub,
+                            "kv": kv_type,
+                            "spec": variant,
+                            "cpu_tensors": stem["stem"] if stem else None,
+                            "ctx": ctx,
+                            "fits": fits,
+                            "resident_bytes": resident,
+                            "kv_bytes": kv,
+                            "draft_kv_bytes": draft_kv,
+                            "total_bytes": total_bytes,
+                            "vram_cap_bytes": vram_cap_bytes,
+                            "kv_location": kv_location,
+                            "flags": flags,
+                            "notes": notes,
+                        })
     return candidates

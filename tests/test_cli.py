@@ -444,5 +444,45 @@ class TestCliFitOnly(unittest.TestCase):
             self.assertIsNotNone(c["ceiling_tps"])
             self.assertEqual(c["ceiling_binding"], "ram")
 
+
+    def test_cpu_tensors_end_to_end(self):
+        # synthetic model: token_embd stem is ~70 MiB; cap 150 MB with
+        # margin 0 -> base candidates infeasible (resident ~183 MB),
+        # -ot variants fit (resident ~113 MB). min-mb 32 detects the stem.
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "150",
+                "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
+                "--margin-mb", "0", "--fit-only", "--cpu-tensors",
+                "--cpu-tensor-min-mb", "32"]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None):
+            rc = cli.main(argv + ["--out-dir", tmp.name])
+        self.assertEqual(rc, 0)
+        with open(os.path.join(tmp.name, "results.jsonl")) as f:
+            records = [json.loads(l) for l in f if l.strip()]
+        header = records[0]
+        self.assertTrue(header["cpu_tensors"])
+        self.assertEqual(header["cpu_tensor_min_mb"], 32)
+        cands = [r for r in records if r["kind"] == "candidate"]
+        ot = [c for c in cands if c["cpu_tensors"]]
+        base = [c for c in cands if not c["cpu_tensors"]]
+        self.assertTrue(ot)
+        self.assertEqual(len(ot), len(base))  # one variant per base candidate
+        self.assertTrue(any(c["fits"] for c in ot))
+        self.assertFalse(any(c["fits"] for c in base))
+        for c in ot:
+            if c["fits"]:
+                i = c["flags"].index("-ot")
+                self.assertEqual(c["flags"][i + 1], "token_embd=CPU")
+        # resident reduced by exactly the stem bytes
+        pair = {c["ncmoe"]: c for c in ot if c["fits"]}
+        base_by_k = {c["ncmoe"]: c for c in base}
+        for k, c in pair.items():
+            self.assertLess(c["resident_bytes"], base_by_k[k]["resident_bytes"])
+
 if __name__ == "__main__":
     unittest.main()

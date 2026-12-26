@@ -1,0 +1,128 @@
+# moe-picker report
+
+## Run metadata
+
+- Model: `/home/rssndr/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` (architecture: `qwen4exp`)
+- Model identity: `{"algo": "sha256", "shard_sha256": ["513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c", "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"], "combined_sha256": "b35094ca7a095a2bc905debf9846fc1d11766321e04778641928a5bfd444ef34"}`
+- Engine: `/home/rssndr/llama.cpp/build/bin/llama-server` (commit `a4e5552dbbb8128d5a3335b7dafba40a45a24eac`)
+- Machine: `{"loadavg": [1.94, 1.39, 0.83], "hwprobe": {"ram_mb": 31775, "ram_kind": null, "gpus": [{"vendor": "Nvidia", "model": "NVIDIA GeForce RTX 3070 Ti Laptop GPU", "vram_mb": 8192, "shared": false, "state": "Ok", "primary": true}, {"vendor": "Intel", "model": "Intel Corporation Alder Lake-P GT2 [Iris Xe Graphics]", "vram_mb": null, "shared": true, "state": "Ok", "primary": false}], "unified_memory": false, "metal_max_working_set_mb": null}}`
+- Objective: decode (default — **guess**: v0 default, not derived from real usage)
+- Context (-c): 32768
+- VRAM cap: 7750 MB
+- KV offload (-nkvo): false
+- Port: 8181
+- Runs: 2, cooldown: 3.0 s
+- Timestamp: 2026-12-26T09:55:59+0100
+
+## Pareto front
+
+Medians over phase="run" measures (warmup discarded, errored runs excluded); load_s from the phase="load" record; prefill t/s from the phase="prefill" long-prompt probe when present (labelled), else the run-record median.
+
+| id | flags | decode t/s | vs ceiling | ttft ms | prefill t/s | vram peak MB | load s | throttle |
+|---|---|---|---|---|---|---|---|---|
+| 68 | `-ngl 99 -ncmoe 33 -ub 2048 --cache-type-k q8_0 --cache-type-v q8_0 -ot per_layer_token_embd=CPU` | 34.2902 | — | 387.997 | 77.4636 (run median) | 6332 | 18.622 | no |
+| 70 | `-ngl 99 -ncmoe 34 -ub 2048 --cache-type-k q8_0 --cache-type-v q8_0 -ot per_layer_token_embd=CPU` | 32.3821 | — | 383.663 | 78.9651 (run median) | 5915 | 11.5616 | no |
+
+⚠ KV=q4_0 candidates carry a quality caveat: KV-cache quantization is not quality-neutral and may degrade output quality.
+
+## Dominated / excluded candidates
+
+| id | flags | reason |
+|---|---|---|
+| 1 | (no flags) | pruned infeasible (fits=false) |
+| 2 | (no flags) | pruned infeasible (fits=false) |
+| 3 | (no flags) | pruned infeasible (fits=false) |
+| 4 | (no flags) | pruned infeasible (fits=false) |
+| 5 | (no flags) | pruned infeasible (fits=false) |
+| 6 | (no flags) | pruned infeasible (fits=false) |
+| 7 | (no flags) | pruned infeasible (fits=false) |
+| 8 | (no flags) | pruned infeasible (fits=false) |
+| 9 | (no flags) | pruned infeasible (fits=false) |
+| 10 | (no flags) | pruned infeasible (fits=false) |
+| 11 | (no flags) | pruned infeasible (fits=false) |
+| 12 | (no flags) | pruned infeasible (fits=false) |
+| 13 | (no flags) | pruned infeasible (fits=false) |
+| 14 | (no flags) | pruned infeasible (fits=false) |
+| 15 | (no flags) | pruned infeasible (fits=false) |
+| 16 | (no flags) | pruned infeasible (fits=false) |
+| 17 | (no flags) | pruned infeasible (fits=false) |
+| 18 | (no flags) | pruned infeasible (fits=false) |
+| 19 | (no flags) | pruned infeasible (fits=false) |
+| 20 | (no flags) | pruned infeasible (fits=false) |
+| 21 | (no flags) | pruned infeasible (fits=false) |
+| 22 | (no flags) | pruned infeasible (fits=false) |
+| 23 | (no flags) | pruned infeasible (fits=false) |
+| 24 | (no flags) | pruned infeasible (fits=false) |
+| 25 | (no flags) | pruned infeasible (fits=false) |
+| 26 | (no flags) | pruned infeasible (fits=false) |
+| 27 | (no flags) | pruned infeasible (fits=false) |
+| 28 | (no flags) | pruned infeasible (fits=false) |
+| 29 | (no flags) | pruned infeasible (fits=false) |
+| 30 | (no flags) | pruned infeasible (fits=false) |
+| 31 | (no flags) | pruned infeasible (fits=false) |
+| 32 | (no flags) | pruned infeasible (fits=false) |
+| 33 | (no flags) | pruned infeasible (fits=false) |
+| 34 | (no flags) | pruned infeasible (fits=false) |
+| 35 | (no flags) | pruned infeasible (fits=false) |
+| 36 | (no flags) | pruned infeasible (fits=false) |
+| 37 | (no flags) | pruned infeasible (fits=false) |
+| 38 | (no flags) | pruned infeasible (fits=false) |
+| 39 | (no flags) | pruned infeasible (fits=false) |
+| 40 | (no flags) | pruned infeasible (fits=false) |
+| 41 | (no flags) | pruned infeasible (fits=false) |
+| 42 | (no flags) | pruned infeasible (fits=false) |
+| 43 | (no flags) | pruned infeasible (fits=false) |
+| 44 | (no flags) | pruned infeasible (fits=false) |
+| 45 | (no flags) | pruned infeasible (fits=false) |
+| 46 | (no flags) | pruned infeasible (fits=false) |
+| 47 | (no flags) | pruned infeasible (fits=false) |
+| 48 | (no flags) | pruned infeasible (fits=false) |
+| 49 | (no flags) | pruned infeasible (fits=false) |
+| 50 | (no flags) | pruned infeasible (fits=false) |
+| 51 | (no flags) | pruned infeasible (fits=false) |
+| 52 | (no flags) | pruned infeasible (fits=false) |
+| 53 | (no flags) | pruned infeasible (fits=false) |
+| 54 | (no flags) | pruned infeasible (fits=false) |
+| 55 | (no flags) | pruned infeasible (fits=false) |
+| 56 | (no flags) | pruned infeasible (fits=false) |
+| 57 | (no flags) | pruned infeasible (fits=false) |
+| 58 | (no flags) | pruned infeasible (fits=false) |
+| 59 | (no flags) | pruned infeasible (fits=false) |
+| 60 | (no flags) | pruned infeasible (fits=false) |
+| 61 | (no flags) | pruned infeasible (fits=false) |
+| 62 | (no flags) | pruned infeasible (fits=false) |
+| 63 | (no flags) | pruned infeasible (fits=false) |
+| 64 | (no flags) | pruned infeasible (fits=false) |
+| 65 | (no flags) | pruned infeasible (fits=false) |
+| 66 | (no flags) | pruned infeasible (fits=false) |
+| 67 | (no flags) | pruned infeasible (fits=false) |
+| 69 | (no flags) | pruned infeasible (fits=false) |
+| 71 | (no flags) | pruned infeasible (fits=false) |
+| 72 | `-ngl 99 -ncmoe 35 -ub 2048 --cache-type-k q8_0 --cache-type-v q8_0 -ot per_layer_token_embd=CPU` | no successful runs |
+| 73 | (no flags) | pruned infeasible (fits=false) |
+| 74 | `-ngl 99 -ncmoe 36 -ub 2048 --cache-type-k q8_0 --cache-type-v q8_0 -ot per_layer_token_embd=CPU` | no successful runs |
+| 75 | (no flags) | pruned infeasible (fits=false) |
+| 76 | `-ngl 99 -ncmoe 37 -ub 2048 --cache-type-k q8_0 --cache-type-v q8_0 -ot per_layer_token_embd=CPU` | no successful runs |
+| 77 | (no flags) | pruned infeasible (fits=false) |
+| 78 | `-ngl 99 -ncmoe 38 -ub 2048 --cache-type-k q8_0 --cache-type-v q8_0 -ot per_layer_token_embd=CPU` | no successful runs |
+| 79 | (no flags) | pruned infeasible (fits=false) |
+| 80 | `-ngl 99 -ncmoe 39 -ub 2048 --cache-type-k q8_0 --cache-type-v q8_0 -ot per_layer_token_embd=CPU` | no successful runs |
+| 81 | (no flags) | pruned infeasible (fits=false) |
+| 82 | `-ngl 99 -ncmoe 40 -ub 2048 --cache-type-k q8_0 --cache-type-v q8_0 -ot per_layer_token_embd=CPU` | no successful runs |
+| 83 | (no flags) | pruned infeasible (fits=false) |
+| 84 | `-ngl 99 -cmoe -ub 2048 --cache-type-k q8_0 --cache-type-v q8_0 -ot per_layer_token_embd=CPU` | no successful runs |
+
+
+## Recommended command
+
+Candidate 68 — best on objective `decode` among the Pareto front (port 8181).
+
+```bash
+/home/rssndr/llama.cpp/build/bin/llama-server -m /home/rssndr/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --port 8181 -c 32768 -ngl 99 -ncmoe 33 -ub 2048 --cache-type-k q8_0 --cache-type-v q8_0 -ot per_layer_token_embd=CPU
+```
+
+
+## Ceiling verdict
+
+No ceiling data for the recommended candidate — pass `--bw-ram`/`--bw-vram` (hwprobe reports no RAM bandwidth on this machine) or `--calibrate-bandwidth`.
+

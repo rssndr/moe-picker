@@ -6,6 +6,7 @@ from src.moe_pick.placement import (
     SPEC_VARIANTS,
     PlacementError,
     enumerate_candidates,
+    find_cpu_tensor_stems,
     kv_bytes,
 )
 
@@ -626,6 +627,78 @@ class TestKvSpill(unittest.TestCase):
             self.assertEqual(c["kv_location"], "ram-spill")
             self.assertGreater(c["draft_kv_bytes"], 0)
             self.assertIn("draft KV", c["notes"])
+
+
+class TestCpuTensors(unittest.TestCase):
+    """v2.3: auto-detected -ot <stem>=CPU variants for large global tensors."""
+
+    def test_stems_detected_with_exact_bytes(self):
+        m = make_model(L=4, embd_bytes=3 * _MiB)
+        stems = find_cpu_tensor_stems(m, _MiB)
+        self.assertEqual(len(stems), 1)
+        self.assertEqual(stems[0]["stem"], "token_embd")
+        self.assertEqual(stems[0]["pattern"], "token_embd")
+        self.assertEqual(stems[0]["bytes"], 3 * _MiB)
+
+    def test_threshold_excludes_small_stems(self):
+        m = make_model(L=4, embd_bytes=3 * _MiB)
+        self.assertEqual(find_cpu_tensor_stems(m, 4 * _MiB), [])
+
+    def test_per_layer_tensors_not_considered(self):
+        # a huge per-layer expert tensor must not become a stem
+        m = make_model(L=4, expert_bytes=5 * _MiB, embd_bytes=100)
+        self.assertEqual(find_cpu_tensor_stems(m, _MiB), [])
+
+    def test_default_off_no_variants(self):
+        m = make_model(L=4, embd_bytes=3 * _MiB)
+        cands = enumerate_candidates(m, vram_cap_mb=100, ctx=1024,
+                                     ub_grid=[512], kv_grid=["f16"],
+                                     margin_mb=0)
+        self.assertEqual(len(cands), 5)
+        self.assertTrue(all(c["cpu_tensors"] is None for c in cands))
+
+    def test_variant_flags_and_resident_reduction(self):
+        m = make_model(L=4, embd_bytes=3 * _MiB)
+        cands = enumerate_candidates(m, vram_cap_mb=3, ctx=1024,
+                                     ub_grid=[512], kv_grid=["f16"],
+                                     margin_mb=0, cpu_tensors=True,
+                                     cpu_tensor_min_bytes=_MiB)
+        self.assertEqual(len(cands), 10)  # 5 k x 2 variants
+        by = {(c["ncmoe"], c["cpu_tensors"]): c for c in cands}
+        base, ot = by[(4, None)], by[(4, "token_embd")]
+        # cap 3 MiB: base (resident 3 MiB + KV 2 MiB) infeasible,
+        # ot variant (resident ~0 + KV 2 MiB) fits
+        self.assertFalse(base["fits"])
+        self.assertTrue(ot["fits"])
+        self.assertEqual(ot["resident_bytes"], base["resident_bytes"] - 3 * _MiB)
+        self.assertIn("-ot", ot["flags"])
+        i = ot["flags"].index("-ot")
+        self.assertEqual(ot["flags"][i + 1], "token_embd=CPU")
+        self.assertNotIn("-ot", base["flags"])
+
+    def test_both_fit_at_large_cap(self):
+        m = make_model(L=4, embd_bytes=3 * _MiB)
+        cands = enumerate_candidates(m, vram_cap_mb=6, ctx=1024,
+                                     ub_grid=[512], kv_grid=["f16"],
+                                     margin_mb=0, cpu_tensors=True,
+                                     cpu_tensor_min_bytes=_MiB)
+        self.assertTrue(all(c["fits"] for c in cands))
+
+    def test_composes_with_spec_and_spill(self):
+        m = make_model(L=4, embd_bytes=3 * _MiB, next_predict_count=1)
+        cands = enumerate_candidates(m, vram_cap_mb=3, ctx=1024,
+                                     ub_grid=[512], kv_grid=["f16"],
+                                     margin_mb=0, cpu_tensors=True,
+                                     cpu_tensor_min_bytes=_MiB,
+                                     spec_grid=["off", "mtp3cpu"], kv_spill=True)
+        # 5 k x 2 spec x 2 cpu variants
+        self.assertEqual(len(cands), 20)
+        ot_spec = [c for c in cands if c["cpu_tensors"] == "token_embd"
+                   and c["spec"] == "mtp3cpu" and c["fits"]]
+        self.assertTrue(ot_spec)
+        for c in ot_spec:
+            self.assertIn("-ot", c["flags"])
+            self.assertIn("--spec-type", c["flags"])
 
 if __name__ == "__main__":
     unittest.main()

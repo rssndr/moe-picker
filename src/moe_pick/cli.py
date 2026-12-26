@@ -178,6 +178,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "load with KV in RAM on engines with auto-KV-offload "
                         "(verified on distro 10015); off by default because "
                         "engines without it OOM at load")
+    p.add_argument("--cpu-tensors", action="store_true",
+                   help="auto-detect large always-resident global tensors "
+                        "(>= --cpu-tensor-min-mb) and emit '-ot <stem>=CPU' "
+                        "variants with their exact bytes subtracted from the "
+                        "resident base (e.g. Qwen4's per_layer_token_embd)")
+    p.add_argument("--cpu-tensor-min-mb", type=int, default=512, metavar="MB",
+                   help="minimum stem size for --cpu-tensors detection "
+                        "(default: 512 MB)")
     p.add_argument("--port", type=int, default=8181)
     p.add_argument("--objective", default="decode", choices=OBJECTIVES)
     p.add_argument("--margin-mb", type=int, default=512, help="VRAM safety margin (incl. compute buf)")
@@ -246,7 +254,9 @@ def main(argv=None) -> int:
             model, vram_cap_mb=args.vram_cap, ctx=args.ctx,
             ub_grid=ub_grid, kv_grid=kv_grid,
             nkvo=args.nkvo, margin_mb=args.margin_mb,
-            spec_grid=spec_grid, kv_spill=args.kv_spill)
+            spec_grid=spec_grid, kv_spill=args.kv_spill,
+            cpu_tensors=args.cpu_tensors,
+            cpu_tensor_min_bytes=args.cpu_tensor_min_mb * 1024 ** 2)
     except PlacementError as e:
         print(f"moe-pick: placement failed: {e}", file=sys.stderr)
         return 2
@@ -313,7 +323,9 @@ def main(argv=None) -> int:
                    "version": _engine_version(engine_bin)},
         "machine": machine,
         "objective": args.objective, "ctx": args.ctx,
-        "vram_cap_mb": args.vram_cap, "nkvo": args.nkvo, "kv_spill": args.kv_spill, "port": args.port,
+        "vram_cap_mb": args.vram_cap, "nkvo": args.nkvo, "kv_spill": args.kv_spill,
+        "cpu_tensors": args.cpu_tensors,
+        "cpu_tensor_min_mb": args.cpu_tensor_min_mb, "port": args.port,
         "runs": args.runs, "cooldown_s": args.cooldown,
         "ub_grid": ub_grid, "kv_grid": kv_grid, "spec_grid": spec_grid,
         "margin_mb": args.margin_mb, "limit": args.limit,

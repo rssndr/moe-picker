@@ -90,6 +90,18 @@ Revision history:
   decode t/s × active RAM bytes = effective BW; recorded in
   `bench.calibration`, overrides `--bw-ram`. Live-validated: 20.1 GB/s,
   consistent with the 17.7–19.0 GB/s curve-implied range.
+- r13 (v2.3, auto -ot variants): `find_cpu_tensor_stems` detects large
+  always-resident global tensors (embd/other groups, layer is None,
+  grouped by name stem, >= cpu_tensor_min_bytes); `enumerate_candidates`
+  gains `cpu_tensors`/`cpu_tensor_min_bytes` and emits one variant per
+  stem with '-ot <stem>=CPU' flags (regex_search semantics verified at
+  src/llama-model-loader.cpp:1393) and the stem's exact bytes subtracted
+  from the resident base. cli gains `--cpu-tensors` /
+  `--cpu-tensor-min-mb` (default 512 MB), recorded in the header.
+  Live-validated on Qwen4-35B-A3B-UD-IQ4_XS (2-shard): 0/126 -> 9/84
+  fitting candidates, all '-ot per_layer_token_embd=CPU' — the lever
+  from the user's hand-written qwen4() command, now discovered
+  automatically (results/qwen4-ot-demo/).
 - r12 (v2.2, spec telemetry): measure records gain draft_n /
   draft_n_accepted / accept_rate (filled from server timings when
   present — spec candidates only); report shows a measured

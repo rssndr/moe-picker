@@ -10,7 +10,8 @@ module interfaces: `V0-BUILD.md`.
 ./moe-pick --model MODEL.gguf --vram-cap 7750 --ctx 32764 \
   [--engine-bin ~/projects/llama.cpp/build/bin] \
   [--ub "1024 2048 4096"] [--kv "q8_0 q4_0"] \
-  [--runs 3] [--cooldown 20] [--rounds 2] [--nkvo] [--kv-spill] [--warmup-runs 1] \
+  [--runs 3] [--cooldown 20] [--rounds 2] [--nkvo] [--kv-spill] \
+  [--warmup-runs 1] [--cpu-tensors] [--cpu-tensor-min-mb 512] \
   [--n-predict 256] [--extra-flags "-fa on -b 4096"] \
   [--objective decode|balanced|prefill|load] \
   [--prefill-file ~/projects/bench/engine-comparison/prefill.txt] \
@@ -52,6 +53,14 @@ remaining visits of already-measured candidates whose ceiling is more than
 without ceiling data are never pruned. v1 complete: ceiling model
 validated against the live k-curve and cross-checked against llama-bench
 (server telemetry within ~6% — see NOTES.md validation log).
+
+**Auto -ot variants (v2.3):** `--cpu-tensors` detects large
+always-resident global tensors (>= `--cpu-tensor-min-mb`, default 512 MB)
+and emits `-ot <stem>=CPU` variants with exact byte math — e.g. Qwen4's
+10.73 GiB `per_layer_token_embd`, which no -ngl/-ncmoe flag moves
+(0/126 -> 9/84 fitting candidates live). Per-token embedding row reads
+from RAM are negligible next to expert streaming; RAM capacity itself is
+not modeled. Combinations of multiple stems are not enumerated.
 
 **Spec decode (v2 part 1):** `--spec-grid "off mtp3cpu"` adds MTP
 draft variants to the candidate grid (requires a model with

@@ -152,6 +152,17 @@ guess.
   resident + margin <= cap, marked kv_location="ram-spill" with a ⚠
   report label; live-validated (Tiel k=39 at 262k: 33.6 t/s, VRAM peak
   7364 MB = resident + compute, KV in RAM — results/spill-demo/).
+- **Auto -ot discovery (v2.3):** the user's hand-written qwen4() command
+  uses `-ot per_layer_token_embd=CPU` + a background `cat shard2 >
+  /dev/null` page-cache warm. Tensor data confirmed shard 2 is 100%
+  that 10.73 GiB table (random-access embedding lookups; the cat pins
+  it in RAM so lookups never page-fault to SSD). The picker now detects
+  such stems automatically (`--cpu-tensors`) and emits -ot variants with
+  exact byte math — on Qwen4 it goes from 0/126 to 9/84 fitting
+  candidates. Their engine is a third binary (~/llama.cpp/build,
+  1.1.1-dev) — engine headers matter. Their targeted warm (shard 2
+  only, since 29.8 GiB model ~ 31.7 GB RAM) vs the picker's warm-all
+  remains a possible `--warm-shards` refinement.
 - **Spec ceiling: measurement over prediction (v2.2):** a predictive
   spec ceiling would need the draft/verify cost ratios; the naive
   bandwidth-amortization bound (x(1+alpha*d) ~= x3.5 at alpha=0.85,
