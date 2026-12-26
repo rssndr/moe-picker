@@ -360,6 +360,22 @@ class TestServerHTTP(unittest.TestCase):
                           "cache_prompt": False, "temperature": 0,
                           "ignore_eos": True})
 
+    def test_complete_applies_sampling_dict(self):
+        # r20 (review point 6): the sampling protocol is part of the
+        # payload — realistic sampling is the default since temp 0
+        # inflated spec-decode speedups
+        server = Server("/fake/bin", "/models/m.gguf", port=8181,
+                        sampling={"temperature": 1.0, "top_p": 0.95,
+                                  "top_k": 20})
+        with mock.patch("urllib.request.urlopen",
+                        return_value=fake_response(COMPLETION_RESPONSE)) as urlopen:
+            server.complete("hello world", n_predict=32)
+        req = urlopen.call_args[0][0]
+        self.assertEqual(json.loads(req.data.decode()),
+                         {"prompt": "hello world", "n_predict": 32,
+                          "cache_prompt": False, "ignore_eos": True,
+                          "temperature": 1.0, "top_p": 0.95, "top_k": 20})
+
     def test_complete_http_error_raises_bench_error(self):
         import io
         server = Server("/fake/bin", "/models/m.gguf")

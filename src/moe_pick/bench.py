@@ -83,13 +83,23 @@ class Server:
     """
 
     def __init__(self, engine_bin: str, model_path: str, port: int = 8181,
-                 base_flags: list[str] | None = None):
+                 base_flags: list[str] | None = None,
+                 sampling: dict | None = None):
         if os.path.isdir(engine_bin):
             engine_bin = os.path.join(engine_bin, "llama-server")
         self.engine_bin = engine_bin
         self.model_path = model_path
         self.port = port
         self.base_flags = list(base_flags or [])
+        # Sampling protocol for every completion this server serves
+        # (r20, external review point 6): temperature 0 made spec-decode
+        # candidates look far faster than they are at real sampling
+        # settings (draft acceptance is sampling-dependent — measured:
+        # 88.5% at temp 0 vs ~51% at temp 1.0/top_p 0.95/top_k 20 on
+        # Sage, +43% speedup evaporating to -3%). The cli always passes
+        # an explicit dict; the default here keeps the legacy temp-0
+        # payload for direct Server users.
+        self.sampling = dict(sampling or {"temperature": 0})
         self.proc = None          # subprocess.Popen while running
         self.log_path = None
         self._log_file = None
@@ -218,18 +228,19 @@ class Server:
 
     def complete(self, prompt: str, *, n_predict: int = BENCH_N_PREDICT,
                  timeout_s: float = 3600.0) -> dict:
-        """POST /completion with a fixed bench payload; return the parsed JSON.
+        """POST /completion with the bench payload; return the parsed JSON.
 
-        Payload mirrors the verified prior-art shape (ctx256k-sweep.sh):
-        {"prompt", "n_predict", "cache_prompt": false, "temperature": 0,
-        "ignore_eos": true}. ignore_eos keeps generation length uniform across
-        candidates (an early EOS would otherwise make cross-candidate decode
-        comparisons noisy). The response carries the server "timings" object
-        (see module docstring). Raises BenchError on HTTP/JSON failure.
+        Payload: {"prompt", "n_predict", "cache_prompt": false,
+        "ignore_eos": true} plus the server's sampling dict (temperature,
+        top_p, top_k — r20). ignore_eos keeps generation length uniform
+        across candidates (an early EOS would otherwise make
+        cross-candidate decode comparisons noisy). The response carries
+        the server "timings" object (see module docstring). Raises
+        BenchError on HTTP/JSON failure.
         """
         payload = {"prompt": prompt, "n_predict": n_predict,
-                   "cache_prompt": False, "temperature": 0,
-                   "ignore_eos": True}
+                   "cache_prompt": False, "ignore_eos": True,
+                   **self.sampling}
         req = urllib.request.Request(
             self._url("/completion"), data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json"})

@@ -161,6 +161,12 @@ def attention_layers(model: dict) -> list[int]:
     else:
         interval = meta.get("full_attention_interval")
         if isinstance(interval, int) and interval > 0:
+            # r20 review note: the (i+1) % interval rule is the
+            # qwen35moe.cpp:20-26 derivation and is applied to any
+            # architecture carrying this metadata key. It is only safe
+            # because the tensor cross-check below raises on
+            # disagreement — an architecture whose interval semantics
+            # differ would fail loudly here, not silently miscount.
             from_meta = sorted(
                 i for i in range(trunk) if (i + 1) % interval == 0
             )
@@ -470,7 +476,8 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                          spec_grid: list[str] | None = None,
                          kv_spill: bool = False,
                          cpu_tensors: bool = False,
-                         cpu_tensor_min_bytes: int = 512 * 1024 ** 2) -> list[dict]:
+                         cpu_tensor_min_bytes: int = 512 * 1024 ** 2,
+                         draft_cache_type_flags: bool = False) -> list[dict]:
     """Enumerate the ncmoe × ub × KV (× spec) frontier per SPEC.md Interface 2.
 
     Emits every candidate (feasible or not) with canonical flags.
@@ -603,24 +610,29 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                         stem_bytes = stem["bytes"] if stem else 0
                         # resident with the stem's tensors moved to CPU (-ot)
                         resident = resident_bytes - stem_bytes
-                        # The MTP draft context's KV cache type is ALWAYS f16, independent of
-                        # the candidate's --cache-type-k/v: the draft params struct
-                        # defaults cache_type_k/v to GGML_TYPE_F16 (common.h:365,
-                        # 617) and no CLI flag overrides them;
-                        # common_base_params_to_speculative copies them into the
-                        # draft context params (common/speculative.cpp:3189-3190,
-                        # called from server-context.cpp:1375). Live-verified on
+                        # Draft cache type (r19, r20): the engine's draft
+                        # params default cache_type_k/v to GGML_TYPE_F16
+                        # (common.h:365,617) and common_base_params_to_
+                        # speculative copies them into the draft context
+                        # params (common/speculative.cpp:3189-3190, called
+                        # from server-context.cpp:1375) — live-verified on
                         # Sage @262k q8_0: the draft KV alloc that OOMed was
-                        # exactly 512 MiB = 1 layer x 2(K+V) x 2(hkv) x 256(hd)
-                        # x 2 B (f16) x 262144 ctx, not the 285 MiB q8_0 would
-                        # give. The draft indexer cache follows the same context
+                        # exactly 512 MiB = 1 layer f16, not the 285 MiB
+                        # q8_0 would give. Engines WITH -ctkd/-ctvd
+                        # (--cache-type-k/v-draft, common/arg.cpp:4173-4182)
+                        # let the tool set the draft type explicitly, so
+                        # draft_cache_type_flags=True sizes the draft cache
+                        # at the candidate's KV type and emits the flags;
+                        # without them the f16 default is assumed (r19).
+                        # The draft indexer cache follows the same context
                         # cache type. -nkvo IS inherited by the draft context
                         # (not overridden in common_base_params_to_speculative),
                         # so draft_vram stays 0 under nkvo.
-                        draft_kv = (kv_bytes(model, ctx, "f16",
+                        draft_type = kv_type if draft_cache_type_flags else "f16"
+                        draft_kv = (kv_bytes(model, ctx, draft_type,
                                              n_layers=n_draft_layers)
                                     if variant != "off" else 0)
-                        draft_idx = (indexer_bytes(model, ctx, "f16",
+                        draft_idx = (indexer_bytes(model, ctx, draft_type,
                                                    n_layers=n_draft_layers)
                                      if variant != "off" else 0)
                         draft_cache = draft_kv + draft_idx
@@ -657,6 +669,10 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                         if fits:
                             flags = (_placement_flags(k, L, ub, kv_type)
                                      + SPEC_VARIANTS[variant])
+                            if variant != "off" and draft_cache_type_flags:
+                                # set the draft KV type explicitly so the
+                                # sized draft cache matches what loads
+                                flags += ["-ctkd", kv_type, "-ctvd", kv_type]
                             if stem:
                                 flags += ["-ot", f"{stem['pattern']}=CPU"]
                         else:
@@ -685,6 +701,8 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                             "kv_bytes": kv,
                             "indexer_bytes": idx,
                             "draft_kv_bytes": draft_kv,
+                            "draft_kv_type": (draft_type if variant != "off"
+                                              else None),
                             "draft_indexer_bytes": draft_idx,
                             "total_bytes": total_bytes,
                             "vram_cap_bytes": vram_cap_bytes,

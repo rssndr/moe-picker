@@ -52,6 +52,22 @@ def _engine_supports_spec(engine_bin: str) -> bool:
     return "--spec-type" in out and "draft-mtp" in out
 
 
+def _engine_supports_draft_cache_type(engine_bin: str) -> bool:
+    """Probe `llama-server --help` for -ctkd/-ctvd (draft KV cache type
+    flags, r20 review point 4). When present, the tool sets the draft
+    cache type explicitly per candidate instead of assuming the engine's
+    f16 default. Fail-soft: any error -> False."""
+    try:
+        res = subprocess.run([engine_bin, "--help"], capture_output=True,
+                             text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if res.returncode != 0:
+        return False
+    out = res.stdout + res.stderr
+    return "-ctkd" in out or "--cache-type-k-draft" in out
+
+
 def _engine_version(engine_bin: str):
     """`llama-server --version` output (first line), else None.
 
@@ -130,10 +146,11 @@ def warm_page_cache(shards: list[str], chunk_bytes: int = 8 << 20) -> float:
 def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[str],
                      kv_type: str, n_predict: int, log_path: str,
                      ot_flags: list[str] | None = None,
-                     nkvo: bool = False) -> tuple[float, dict]:
+                     nkvo: bool = False,
+                     sampling: dict | None = None) -> tuple[float, dict]:
     """Active probe: measure effective RAM bandwidth for expert reads.
 
-    Config: -ngl 99 -cmoe → routed experts on CPU (RAM), everything else
+    Config: -ngl L+1 -cmoe → routed experts on CPU (RAM), everything else
     (attention, shared experts, output, KV) on GPU. This matches the
     candidate regime where RAM expert reads bind. An all-CPU probe
     (-ngl 0) was tried and rejected: it makes CPU *compute* the bottleneck
@@ -156,7 +173,8 @@ def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[s
     probe_flags = (["-ngl", str(model["block_count"] + 1), "-cmoe"]
                    + list(ot_flags or [])
                    + (["-nkvo"] if nkvo else []))
-    server = Server(engine_bin, model["path"], port=port, base_flags=base_flags)
+    server = Server(engine_bin, model["path"], port=port, base_flags=base_flags,
+                    sampling=sampling)
     try:
         load_s = server.start(probe_flags, log_path)
         server.complete(BENCH_PROMPT, n_predict=min(32, n_predict))  # warmup, discarded
@@ -170,7 +188,7 @@ def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[s
         # bw estimate stays consistent with spill-candidate annotation.
         active = active_bytes(model, cand, nkvo=nkvo, seq_len=n_predict)
         bw = active["ram"] * tps / 1e9
-        info = {"config": ("experts-on-CPU (-ngl 99 -cmoe)"
+        info = {"config": (f"experts-on-CPU (-ngl {L + 1} -cmoe)"
                            + (" + KV-on-RAM (-nkvo)" if nkvo else "")),
                 "load_s": round(load_s, 1),
                 "decode_tps": round(tps, 2), "n_predict": n_predict,
@@ -264,6 +282,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="text file for the long-prompt prefill probe (enables phase=prefill records)")
     p.add_argument("--n-predict", type=int, default=None,
                    help=f"generated tokens per measured run (default: {BENCH_N_PREDICT})")
+    p.add_argument("--temperature", type=float, default=1.0,
+                   help="sampling temperature for all bench completions "
+                        "(default: 1.0 — realistic sampling; r20: temp 0 "
+                        "inflated spec-decode speedups, measured +43%% at "
+                        "temp 0 vs -3%% at temp 1.0 on Sage)")
+    p.add_argument("--top-p", type=float, default=0.95,
+                   help="sampling top_p for bench completions (default: 0.95)")
+    p.add_argument("--top-k", type=int, default=20,
+                   help="sampling top_k for bench completions (default: 20; "
+                        "0 disables)")
     p.add_argument("--extra-flags", default="",
                    help="extra raw llama-server flags, shell-split passthrough "
                         "(e.g. \"-fa on -b 4096 --load-mode none\")")
@@ -308,16 +336,18 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _detect_vram_mb(gpu_index: int = 0) -> tuple[int, int]:
-    """(total, used) VRAM of GPU `gpu_index` in MiB via nvidia-smi.
+def _detect_vram_mb(gpu_index: int = 0) -> tuple[int, int, int]:
+    """(total, used, free) VRAM of GPU `gpu_index` in MiB via nvidia-smi.
 
     Raises BenchError with an actionable message when detection fails —
     the caller then asks for an explicit --vram-cap (never guess).
-    `used` drives the busy-GPU warning (external review, r18): the auto
-    cap subtracts only the reserve, not other processes' usage.
+    r20 (review point 7): the auto cap is based on memory.free (minus
+    the reserve), not memory.total — other processes' usage is excluded
+    instead of merely warned about. `used` still drives the busy-GPU
+    warning and the pre-flight baseline.
     """
     cmd = ["nvidia-smi", "-i", str(gpu_index),
-           "--query-gpu=memory.total,memory.used",
+           "--query-gpu=memory.total,memory.used,memory.free",
            "--format=csv,noheader,nounits"]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
@@ -326,11 +356,11 @@ def _detect_vram_mb(gpu_index: int = 0) -> tuple[int, int]:
             "nvidia-smi not found on PATH; pass --vram-cap explicitly") from e
     if res.returncode != 0:
         raise BenchError(
-            f"nvidia-smi memory.total,memory.used failed: {res.stderr.strip()}; "
-            "pass --vram-cap explicitly")
+            f"nvidia-smi memory.total,memory.used,memory.free failed: "
+            f"{res.stderr.strip()}; pass --vram-cap explicitly")
     try:
-        total_s, used_s = res.stdout.strip().splitlines()[0].split(",")
-        return int(total_s), int(used_s)
+        total_s, used_s, free_s = res.stdout.strip().splitlines()[0].split(",")
+        return int(total_s), int(used_s), int(free_s)
     except (ValueError, IndexError) as e:
         raise BenchError(
             f"cannot parse nvidia-smi output {res.stdout!r}; "
@@ -351,8 +381,9 @@ def _ram_total_bytes() -> int | None:
 
 def _preflight_vram(engine_bin: str, model: dict, port: int,
                     base_flags: list[str], candidate: dict,
-                    log_path: str, gpu_index: int = 0) -> dict:
-    """Load one fitting candidate; measure actual VRAM (r18, r19).
+                    log_path: str, gpu_index: int = 0,
+                    sampling: dict | None = None) -> dict:
+    """Load one fitting candidate; measure actual VRAM (r18, r19, r20).
 
     The analytic budget folds the compute buffer into margin_mb, but the
     buffer is large (measured 1.7-3.5 GB at b=2048-4096 on this machine)
@@ -360,15 +391,25 @@ def _preflight_vram(engine_bin: str, model: dict, port: int,
     fitting that OOM at load (reproduced live: Sage k=29 @32k loaded at
     7784 MB against a 7680 MB cap). Measure instead of guessing: the
     overhead (measured VRAM minus baseline minus predicted resident+cache)
-    is applied to the candidate's budget, conservatively, since it was
-    measured at the highest-need candidate of its spec variant.
+    is applied to the candidate's budget, conservatively.
 
     r19: predicted includes the draft cache bytes (draft_kv_bytes +
-    draft_indexer_bytes) — the MTP draft context has its own always-f16
-    KV cache and its own compute buffer, so the overhead is measured and
-    applied PER SPEC VARIANT by the caller (a draft compute buffer of
-    ~1846 MiB was measured at -c 262144 on Sage; an off-variant overhead
-    would not cover it).
+    draft_indexer_bytes) — the MTP draft context has its own KV cache
+    and its own compute buffer, so the overhead is measured and applied
+    PER SPEC VARIANT by the caller (a draft compute buffer of ~1846 MiB
+    was measured at -c 262144 on Sage; an off-variant overhead would not
+    cover it).
+
+    r20 (external review point 3): two measurement holes fixed.
+    (a) The probe candidate is now the LARGEST-ub candidate of the
+    variant (the caller sorts ub-desc): compute buffers grow with ub, so
+    an overhead measured at ub=1024 would be too small for ub=4096
+    candidates; measuring at the largest ub and applying it to all is
+    conservative in the safe direction. (b) VRAM is read AFTER one
+    warmup completion, as the peak of several samples — CUDA working
+    memory grows during inference (the r18 OOM repro happened on the
+    SECOND request, not at load), so a reading 1 s after /health
+    underestimates.
 
     Returns a dict recorded in the run header; load failures degrade to a
     warning (the bench records OOMs honestly per candidate anyway).
@@ -382,11 +423,17 @@ def _preflight_vram(engine_bin: str, model: dict, port: int,
     except BenchError:
         baseline = None
     out["baseline_vram_mb"] = baseline
-    server = Server(engine_bin, model["path"], port=port, base_flags=base_flags)
+    server = Server(engine_bin, model["path"], port=port, base_flags=base_flags,
+                    sampling=sampling)
     try:
         server.start(candidate["flags"], log_path)
-        time.sleep(1.0)  # let allocations settle
-        used = _detect_vram_mb(gpu_index)[1]
+        # r20: measure after one warmup completion — VRAM grows during
+        # inference (CUDA working memory), not just at load.
+        server.complete(BENCH_PROMPT, n_predict=32)
+        used = 0
+        for _ in range(3):  # peak of several samples, not a single reading
+            used = max(used, _detect_vram_mb(gpu_index)[1])
+            time.sleep(0.7)
         out["load_ok"] = True
         out["measured_vram_mb"] = used
         predicted = (candidate["resident_bytes"] + candidate["kv_bytes"]
@@ -410,28 +457,33 @@ def main(argv=None) -> int:
     vram_cap_source = "explicit"
     vram_total_mb = None
     vram_used_mb = None
+    vram_free_mb = None
     if args.vram_cap is not None:
         vram_cap = args.vram_cap
     else:
         try:
-            vram_total_mb, vram_used_mb = _detect_vram_mb()
+            vram_total_mb, vram_used_mb, vram_free_mb = _detect_vram_mb()
         except BenchError as e:
             print(f"moe-pick: {e}", file=sys.stderr)
             return 2
-        vram_cap = vram_total_mb - args.vram_reserve_mb
+        # r20 (review point 7): base the auto cap on memory.free, not
+        # memory.total — VRAM used by other processes is excluded from
+        # the cap instead of merely warned about.
+        vram_cap = vram_free_mb - args.vram_reserve_mb
         vram_cap_source = "auto"
         if vram_used_mb > args.vram_reserve_mb:
             print(f"moe-pick: warning: {vram_used_mb} MB VRAM already in use "
-                  f"by other processes; the auto cap ({vram_cap} MB) does not "
-                  f"account for it — pass --vram-cap explicitly if needed",
-                  file=sys.stderr)
+                  f"by other processes; the auto cap ({vram_cap} MB = free "
+                  f"{vram_free_mb} - reserve {args.vram_reserve_mb}) already "
+                  f"excludes it", file=sys.stderr)
         if vram_cap <= 0:
-            print(f"moe-pick: auto VRAM cap {vram_cap} MB (total "
-                  f"{vram_total_mb} - reserve {args.vram_reserve_mb}) is not "
+            print(f"moe-pick: auto VRAM cap {vram_cap} MB (free "
+                  f"{vram_free_mb} - reserve {args.vram_reserve_mb}) is not "
                   "positive; pass --vram-cap explicitly", file=sys.stderr)
             return 2
         print(f"moe-pick: auto VRAM cap {vram_cap} MB "
-              f"(total {vram_total_mb} - reserve {args.vram_reserve_mb})",
+              f"(free {vram_free_mb} - reserve {args.vram_reserve_mb}; "
+              f"total {vram_total_mb}, used {vram_used_mb})",
               file=sys.stderr)
 
     engine_bin = _resolve_engine_bin(args.engine_bin)
@@ -463,6 +515,10 @@ def main(argv=None) -> int:
             print(f"moe-pick: auto spec-grid [off] ({why})", file=sys.stderr)
     else:
         spec_grid = args.spec_grid.split()
+    # r20 (review point 4): engines with -ctkd/-ctvd let the tool set the
+    # draft KV cache type explicitly (sized at the candidate's KV type);
+    # without them the engine's f16 default is assumed (r19).
+    draft_ct_flags = _engine_supports_draft_cache_type(engine_bin)
     try:
         candidates = enumerate_candidates(
             model, vram_cap_mb=vram_cap, ctx=args.ctx,
@@ -470,13 +526,22 @@ def main(argv=None) -> int:
             nkvo=args.nkvo, margin_mb=args.margin_mb,
             spec_grid=spec_grid, kv_spill=args.kv_spill,
             cpu_tensors=args.cpu_tensors,
-            cpu_tensor_min_bytes=args.cpu_tensor_min_mb * 1024 ** 2)
+            cpu_tensor_min_bytes=args.cpu_tensor_min_mb * 1024 ** 2,
+            draft_cache_type_flags=draft_ct_flags)
     except PlacementError as e:
         print(f"moe-pick: placement failed: {e}", file=sys.stderr)
         return 2
 
     n_predict = args.n_predict if args.n_predict is not None else BENCH_N_PREDICT
     extra_flags = shlex.split(args.extra_flags)
+    # Sampling protocol (r20, external review point 6): one protocol for
+    # ALL candidates in a run so off-vs-spec comparisons stay valid.
+    # Default is realistic sampling (temp 1.0 / top_p 0.95 / top_k 20) —
+    # temp 0 inflated spec-decode speedups (draft acceptance is
+    # sampling-dependent: measured 88.5% at temp 0 vs ~51% at temp 1.0
+    # on Sage, +43% speedup evaporating to -3%). Recorded in the header.
+    sampling = {"temperature": args.temperature,
+                "top_p": args.top_p, "top_k": args.top_k}
 
     # -b (logical batch) caps -ub: n_ubatch = min(n_batch, n_ubatch)
     # (llama-context.cpp:321). Without -b, ub values above the default
@@ -556,7 +621,8 @@ def main(argv=None) -> int:
                     ["-c", str(args.ctx), "-np", "1"] + batch_flags + extra_flags,
                     kv_grid[0], n_predict,
                     os.path.join(logs_dir, "calibration.log"),
-                    ot_flags=ot_probe_flags, nkvo=probe_nkvo)
+                    ot_flags=ot_probe_flags, nkvo=probe_nkvo,
+                    sampling=sampling)
             except BenchError as e:
                 # A failed probe must not kill the run: continue without
                 # ceiling data (same degrade-don't-guess philosophy as the
@@ -593,11 +659,13 @@ def main(argv=None) -> int:
         "model": {"path": model["path"], "identity": model["identity"],
                   "architecture": model["architecture"]},
         "engine": {"bin": engine_bin, "commit": _engine_commit(engine_bin),
-                   "version": _engine_version(engine_bin)},
+                   "version": _engine_version(engine_bin),
+                   "draft_cache_type_flags": draft_ct_flags},
         "machine": machine,
         "objective": args.objective, "ctx": args.ctx,
         "vram_cap_mb": vram_cap, "vram_cap_source": vram_cap_source,
         "vram_total_mb": vram_total_mb, "vram_used_mb": vram_used_mb,
+        "vram_free_mb": vram_free_mb,
         "vram_reserve_mb": (args.vram_reserve_mb if vram_cap_source == "auto" else None),
         "nkvo": args.nkvo, "kv_spill": args.kv_spill,
         "cpu_tensors": args.cpu_tensors,
@@ -608,6 +676,7 @@ def main(argv=None) -> int:
         "margin_mb": args.margin_mb, "limit": args.limit,
         "rounds": args.rounds, "order": args.order,
         "bench": {"n_predict": n_predict, "extra_flags": extra_flags,
+                  "sampling": sampling,
                   "batch_size": batch_size, "batch_source": batch_source,
                   "warmup_runs": args.warmup_runs,
                   "page_cache_warm_s": (round(warm_s, 1) if warm_s is not None else None),
@@ -641,8 +710,14 @@ def main(argv=None) -> int:
                     + c.get("draft_indexer_bytes", 0))
 
         by_variant = {}
+        # r20 (review point 3a): probe the LARGEST ub first within each
+        # variant — compute buffers grow with ub, so an overhead measured
+        # at a small ub would be too small for larger-ub candidates.
+        # Applying the largest-ub overhead to all candidates of the
+        # variant is conservative in the safe direction (may over-demote
+        # small-ub candidates, never under-demote large-ub ones).
         for c in sorted((c for c in candidates if c["fits"]),
-                        key=lambda c: -need_bytes(c)):
+                        key=lambda c: (-c["ub"], -need_bytes(c))):
             by_variant.setdefault(c["spec"], []).append(c)
         attempts = []
         overhead_by_variant = {}
@@ -656,7 +731,8 @@ def main(argv=None) -> int:
                       f"k={worst['ncmoe']} {worst['spec']})...", file=sys.stderr)
                 pf = _preflight_vram(
                     engine_bin, model, args.port, pf_base, worst,
-                    os.path.join(logs_dir, f"preflight-{worst['id']}.log"))
+                    os.path.join(logs_dir, f"preflight-{worst['id']}.log"),
+                    sampling=sampling)
                 attempts.append(pf)
                 if pf["load_ok"]:
                     overhead_by_variant[variant] = pf["overhead_mb"]
@@ -751,7 +827,7 @@ def main(argv=None) -> int:
                 cand["log_path"] = os.path.join(
                     logs_dir, f"candidate-{cid}-visit-{order}.log")
                 server = Server(engine_bin, model["path"], port=args.port,
-                                base_flags=base_flags)
+                                base_flags=base_flags, sampling=sampling)
                 try:
                     records = run_candidate(
                         server, cand, runs=args.runs, cooldown_s=args.cooldown,

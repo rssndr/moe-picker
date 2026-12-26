@@ -346,8 +346,12 @@ def write_report_and_recommend(results_path: str, out_md: str,
     cap_line = f"- VRAM cap: {run.get('vram_cap_mb')} MB"
     cap_src = run.get("vram_cap_source")
     if cap_src == "auto":
-        cap_line += (f" (auto: total {run.get('vram_total_mb')} MB - "
-                     f"reserve {run.get('vram_reserve_mb')} MB)")
+        cap_line += (f" (auto: free {run.get('vram_free_mb')} MB - "
+                     f"reserve {run.get('vram_reserve_mb')} MB"
+                     + (f", total {run.get('vram_total_mb')} MB"
+                        f", used {run.get('vram_used_mb')} MB"
+                        if run.get("vram_total_mb") is not None else "")
+                     + ")")
     elif cap_src:
         cap_line += f" ({cap_src})"
     L.append(cap_line)

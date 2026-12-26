@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 from moe_pick import cli
+from moe_pick.placement import kv_bytes
 
 
 def _synthetic_model(next_predict_count: int = 0) -> dict:
@@ -69,6 +70,11 @@ class TestCliFitOnly(unittest.TestCase):
                           "overhead_mb": 0, "error": None})
         patcher.start()
         self.addCleanup(patcher.stop)
+        # r20: don't shell out to the fake engine bin for --help probes
+        patcher = mock.patch.object(
+            cli, "_engine_supports_draft_cache_type", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _run(self, extra_args, model=None):
         tmp = tempfile.TemporaryDirectory()
@@ -111,6 +117,49 @@ class TestCliFitOnly(unittest.TestCase):
         with open(os.path.join(out_dir, "results.jsonl")) as f:
             header = json.loads(f.readline())
         self.assertEqual(header["nkvo"], True)
+
+    def test_sampling_recorded_in_header(self):
+        # r20 (review point 6): the sampling protocol is recorded so runs
+        # stay comparable; default is realistic sampling
+        rc, out_dir = self._run([])
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["bench"]["sampling"],
+                         {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+        rc, out_dir = self._run(["--temperature", "0", "--top-p", "1.0",
+                                 "--top-k", "0"])
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["bench"]["sampling"],
+                         {"temperature": 0, "top_p": 1.0, "top_k": 0})
+
+    def test_draft_cache_type_flags_recorded_and_emitted(self):
+        # r20 (review point 4): engines with -ctkd/-ctvd get the draft KV
+        # type set explicitly (sized at the candidate's KV type); the
+        # header records the capability
+        with mock.patch.object(cli, "_engine_supports_draft_cache_type",
+                               return_value=True), \
+             mock.patch.object(cli, "_engine_supports_spec",
+                               return_value=True):
+            rc, out_dir = self._run([], model=_synthetic_model(next_predict_count=1))
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            records = [json.loads(l) for l in f if l.strip()]
+        self.assertEqual(records[0]["engine"]["draft_cache_type_flags"], True)
+        spec = [r for r in records if r.get("kind") == "candidate"
+                and r.get("spec") == "mtp3cpu" and r.get("fits")]
+        self.assertTrue(spec)
+        for c in spec:
+            self.assertIn("-ctkd", c["flags"])
+            i = c["flags"].index("-ctkd")
+            self.assertEqual(c["flags"][i + 1], c["kv"])
+            self.assertEqual(c["draft_kv_type"], c["kv"])
+            # draft cache sized at the candidate's KV type, not f16
+            self.assertEqual(c["draft_kv_bytes"],
+                             kv_bytes(_synthetic_model(next_predict_count=1),
+                                      4096, c["kv"], n_layers=1))
 
     def test_bench_path_flags_and_header(self):
         """Benchmark path: --n-predict/--extra-flags reach Server/run_candidate,
@@ -179,7 +228,7 @@ class TestCliFitOnly(unittest.TestCase):
              mock.patch.object(cli, "ClockSampler"), \
              mock.patch.object(cli, "run_candidate", side_effect=fake_run_candidate):
             MockServer.return_value.base_flags = None
-            def server_ctor(engine_bin, model_path, port=8181, base_flags=None):
+            def server_ctor(engine_bin, model_path, port=8181, base_flags=None, sampling=None):
                 m = mock.MagicMock()
                 m.base_flags = base_flags
                 return m
@@ -218,7 +267,7 @@ class TestCliFitOnly(unittest.TestCase):
              mock.patch.object(cli, "Server") as MockServer, \
              mock.patch.object(cli, "ClockSampler"), \
              mock.patch.object(cli, "run_candidate", side_effect=fake_run_candidate):
-            def server_ctor(engine_bin, model_path, port=8181, base_flags=None):
+            def server_ctor(engine_bin, model_path, port=8181, base_flags=None, sampling=None):
                 m = mock.MagicMock()
                 m.base_flags = base_flags
                 return m
@@ -599,31 +648,32 @@ class TestCliFitOnly(unittest.TestCase):
 
     def test_vram_cap_auto_default(self):
         rc, out_dir, mock_detect = self._run_without_cap(
-            [], detect=lambda: (7839, 19))
+            [], detect=lambda: (7839, 19, 7820))
         self.assertEqual(rc, 0)
         mock_detect.assert_called_once()
         with open(os.path.join(out_dir, "results.jsonl")) as f:
             header = json.loads(f.readline())
-        self.assertEqual(header["vram_cap_mb"], 7839 - 512)
+        self.assertEqual(header["vram_cap_mb"], 7820 - 512)  # free - reserve
         self.assertEqual(header["vram_cap_source"], "auto")
         self.assertEqual(header["vram_total_mb"], 7839)
         self.assertEqual(header["vram_used_mb"], 19)
+        self.assertEqual(header["vram_free_mb"], 7820)
         self.assertEqual(header["vram_reserve_mb"], 512)
         with open(os.path.join(out_dir, "report.md")) as f:
-            self.assertIn("(auto: total 7839 MB - reserve 512 MB)", f.read())
+            self.assertIn("(auto: free 7820 MB - reserve 512 MB", f.read())
 
     def test_vram_cap_auto_custom_reserve(self):
         rc, out_dir, _ = self._run_without_cap(
-            ["--vram-reserve-mb", "256"], detect=lambda: (7839, 19))
+            ["--vram-reserve-mb", "256"], detect=lambda: (7839, 19, 7820))
         self.assertEqual(rc, 0)
         with open(os.path.join(out_dir, "results.jsonl")) as f:
             header = json.loads(f.readline())
-        self.assertEqual(header["vram_cap_mb"], 7839 - 256)
+        self.assertEqual(header["vram_cap_mb"], 7820 - 256)  # free - reserve
         self.assertEqual(header["vram_reserve_mb"], 256)
 
     def test_vram_cap_explicit_skips_detection(self):
         rc, out_dir, mock_detect = self._run_without_cap(
-            ["--vram-cap", "7750"], detect=lambda: (7839, 19))
+            ["--vram-cap", "7750"], detect=lambda: (7839, 19, 7820))
         self.assertEqual(rc, 0)
         mock_detect.assert_not_called()
         with open(os.path.join(out_dir, "results.jsonl")) as f:
@@ -642,10 +692,11 @@ class TestCliFitOnly(unittest.TestCase):
     def test_detect_vram_mb_parses_nvidia_smi(self):
         with mock.patch.object(cli.subprocess, "run") as mock_run:
             mock_run.return_value = mock.Mock(
-                returncode=0, stdout="7839, 411\n", stderr="")
-            self.assertEqual(cli._detect_vram_mb(), (7839, 411))
+                returncode=0, stdout="7839, 411, 7428\n", stderr="")
+            self.assertEqual(cli._detect_vram_mb(), (7839, 411, 7428))
             cmd = mock_run.call_args[0][0]
-            self.assertTrue(any("memory.total,memory.used" in c for c in cmd))
+            self.assertTrue(any("memory.total,memory.used,memory.free" in c
+                                for c in cmd))
 
     def test_detect_vram_mb_failure_message(self):
         from moe_pick.bench import BenchError
@@ -660,7 +711,7 @@ class TestCliFitOnly(unittest.TestCase):
         import io
         from contextlib import redirect_stderr
         err = io.StringIO()
-        with mock.patch.object(cli, "_detect_vram_mb", return_value=(8192, 3000)), \
+        with mock.patch.object(cli, "_detect_vram_mb", return_value=(8192, 3000, 5192)), \
              mock.patch.object(cli, "load_model",
                                return_value=_synthetic_model()), \
              mock.patch.object(cli, "enumerate_candidates", return_value=[]), \
@@ -690,7 +741,7 @@ class TestCliFitOnly(unittest.TestCase):
              mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
              mock.patch.object(cli, "_engine_version", return_value="v-test"), \
              mock.patch.object(cli, "_machine_snapshot", return_value=None), \
-             mock.patch.object(cli, "_detect_vram_mb", return_value=(8192, 19)), \
+             mock.patch.object(cli, "_detect_vram_mb", return_value=(8192, 19, 8173)), \
              mock.patch.object(cli, "_engine_supports_spec",
                                return_value=spec_support) as mock_spec, \
              mock.patch.object(cli, "calibrate_bw_ram",
@@ -783,7 +834,7 @@ class TestCliFitOnly(unittest.TestCase):
              mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
              mock.patch.object(cli, "_engine_version", return_value="v-test"), \
              mock.patch.object(cli, "_machine_snapshot", return_value=None), \
-             mock.patch.object(cli, "_detect_vram_mb", return_value=(8192, 19)), \
+             mock.patch.object(cli, "_detect_vram_mb", return_value=(8192, 19, 8173)), \
              mock.patch.object(cli, "_engine_supports_spec", return_value=False), \
              mock.patch.object(cli, "Server"), \
              mock.patch.object(cli, "ClockSampler"), \
@@ -869,7 +920,7 @@ class TestCliFitOnly(unittest.TestCase):
              mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
              mock.patch.object(cli, "_engine_version", return_value="v-test"), \
              mock.patch.object(cli, "_machine_snapshot", return_value=None), \
-             mock.patch.object(cli, "_detect_vram_mb", return_value=(8192, 19)), \
+             mock.patch.object(cli, "_detect_vram_mb", return_value=(8192, 19, 8173)), \
              mock.patch.object(cli, "_engine_supports_spec", return_value=False), \
              mock.patch.object(cli, "Server"), \
              mock.patch.object(cli, "ClockSampler"), \
@@ -1040,7 +1091,8 @@ class TestCliFitOnly(unittest.TestCase):
         # with 2000 but would be demoted with 3000; mtp candidates
         # (166-193 MiB) are demoted with 3000 but would survive with 2000 —
         # so the fit decisions prove each variant got its own overhead.
-        def fake_pf(engine_bin, model, port, base_flags, candidate, log_path):
+        def fake_pf(engine_bin, model, port, base_flags, candidate, log_path,
+                    sampling=None):
             ov = 2000 if candidate["spec"] == "off" else 3000
             return {"candidate_id": candidate["id"], "load_ok": True,
                     "measured_vram_mb": 7000, "baseline_vram_mb": 19,
@@ -1082,6 +1134,45 @@ class TestCliFitOnly(unittest.TestCase):
         # mtp got 3000: all demoted (with 2000 all would fit)
         self.assertTrue(all(not c["fits"] for c in mtp))
         self.assertTrue(all("pre-flight" in c["notes"] for c in mtp))
+
+    def test_preflight_probes_largest_ub_first(self):
+        # r20 (review point 3a): compute buffers grow with ub, so the
+        # pre-flight probe candidate must be the largest-ub one of the
+        # variant (an overhead measured at ub=1024 would be too small
+        # for ub=4096 candidates)
+        probed = []
+        def fake_pf(engine_bin, model, port, base_flags, candidate, log_path,
+                    sampling=None):
+            probed.append((candidate["spec"], candidate["ub"],
+                           candidate["ncmoe"]))
+            return {"candidate_id": candidate["id"], "load_ok": True,
+                    "measured_vram_mb": 100, "baseline_vram_mb": 19,
+                    "overhead_mb": 0, "error": None}
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "8192",
+                "--ctx", "4096", "--ub", "1024 4096", "--kv", "q8_0",
+                "--limit", "50", "--runs", "1", "--rounds", "1",
+                "--cooldown", "0", "--no-warm", "--no-calibrate-bandwidth"]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        record = {"kind": "measure", "candidate_id": 1, "order": None,
+                  "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
+                  "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
+                  "clock_avg_mhz": 1000.0, "throttle": False, "error": None}
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "_engine_supports_spec", return_value=False), \
+             mock.patch.object(cli, "_preflight_vram", side_effect=fake_pf), \
+             mock.patch.object(cli, "Server"), \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "run_candidate", return_value=[dict(record)]):
+            rc = cli.main(argv + ["--out-dir", tmp.name])
+        self.assertEqual(rc, 0)
+        self.assertTrue(probed)
+        # first probe of the (only) variant: largest ub, highest need (k=0)
+        self.assertEqual(probed[0], ("off", 4096, 0))
 
     def test_preflight_load_failure_keeps_analytic_fits_with_warning(self):
         import io
