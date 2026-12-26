@@ -19,7 +19,7 @@ def make_model(L=4, attn_bytes=1000, expert_bytes=5000, embd_bytes=2000,
                with_other_tensor=False, expert_count=8,
                attn_k_out_dim=None, embedding_length=2048,
                with_attn_k_tensor=True, next_predict_count=0):
-    """Build a synthetic model.json dict per V0-BUILD.md Interface 1 (r3/r4).
+    """Build a synthetic model.json dict per SPEC.md Interface 1 (r3/r4).
 
     Each layer gets one 'attn' tensor (named attn_k.weight with dims
     [embedding_length, attn_k_out_dim], defaulting to head_count_kv*head_dim

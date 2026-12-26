@@ -17,7 +17,7 @@ from moe_pick import cli
 
 
 def _synthetic_model(next_predict_count: int = 0) -> dict:
-    """A small qwen3moe-like model dict per V0-BUILD.md Interface 1.
+    """A small qwen3moe-like model dict per SPEC.md Interface 1.
 
     head_count=32, head_count_kv=8, head_dim=128, embd=4096; attn_k/v
     weights are [in=4096, out=1024] so out/head_count_kv = 128 = head_dim

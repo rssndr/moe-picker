@@ -1,4 +1,4 @@
-"""Placement model: byte accounting + candidate frontier. Task B — see V0-BUILD.md.
+"""Placement model: byte accounting + candidate frontier. Task B — see SPEC.md.
 
 Byte accounting and flag semantics verified against the local llama.cpp checkout
 (/home/rssndr/projects/llama.cpp):
@@ -306,7 +306,7 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                          kv_spill: bool = False,
                          cpu_tensors: bool = False,
                          cpu_tensor_min_bytes: int = 512 * 1024 ** 2) -> list[dict]:
-    """Enumerate the ncmoe × ub × KV (× spec) frontier per V0-BUILD.md Interface 2.
+    """Enumerate the ncmoe × ub × KV (× spec) frontier per SPEC.md Interface 2.
 
     Emits every candidate (feasible or not) with canonical flags.
     Raises PlacementError on latent experts, dense models, head_dim

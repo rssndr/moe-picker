@@ -1,4 +1,4 @@
-"""GGUF ingest: metadata parsing + file identity. Task A — see V0-BUILD.md.
+"""GGUF ingest: metadata parsing + file identity. Task A — see SPEC.md.
 
 Ground truth, verified against the local llama.cpp checkout
 (/home/rssndr/projects/llama.cpp) — nothing here is from memory:
@@ -30,7 +30,7 @@ Interface 1 (model.json) notes / interpretation decisions:
 - Typed top-level fields come from the stripped metadata. Fields whose
   absence semantically means zero (expert_count, expert_used_count,
   expert_shared_feed_forward_length, next_predict_count — matching the 0
-  defaults in the V0-BUILD.md Interface 1 example) default to 0 when the
+  defaults in the SPEC.md Interface 1 example) default to 0 when the
   key is absent; shape parameters that only some architectures have
   (expert_feed_forward_length, expert_latent_length) and the always-
   present LLM dims (block_count, context_length, embedding_length,
@@ -478,7 +478,7 @@ def _parse_shard(path: str, shard_index: int) -> dict:
             nelements = 1
             for d in dims:
                 nelements *= d
-            # n_bytes = ceil(nelements / block_size) * type_size (V0-BUILD.md);
+            # n_bytes = ceil(nelements / block_size) * type_size (SPEC.md);
             # for valid files ne[0] % blck_size == 0 makes this exact.
             n_bytes = -(-nelements // blck_size) * type_size
             tensors.append({
@@ -540,7 +540,7 @@ def _merge_metadata(shards_kv: list) -> dict:
 
 def load_model(path: str) -> dict:
     """Parse GGUF metadata + tensor inventory into the model.json schema
-    (V0-BUILD.md Interface 1). Raises ModelError on unknown architecture,
+    (SPEC.md Interface 1). Raises ModelError on unknown architecture,
     unknown ggml type, unclassifiable tensor name, or malformed/truncated
     file — never guess.
     """

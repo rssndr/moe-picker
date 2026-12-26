@@ -1,6 +1,6 @@
 """Benchmark protocol: server lifecycle, measurement, thermal sampling, ordering.
 
-Task C — see V0-BUILD.md. Prior art (approach only): /home/rssndr/projects/bench/
+Task C — see SPEC.md. Prior art (approach only): /home/rssndr/projects/bench/
 ctx256k-sweep.sh (server lifecycle, /health polling, bench loop) and
 /home/rssndr/projects/bench/engine-comparison/bench.py (telemetry parsing).
 
@@ -454,7 +454,7 @@ def run_candidate(server: Server, candidate: dict, *, runs: int,
     machines/sessions where cold first runs do appear, not because the
     default needed changing.
 
-    Prefill probe (V0-BUILD r3): when prefill_prompt is set, after the warmup
+    Prefill probe (SPEC r3): when prefill_prompt is set, after the warmup
     issue ONE long-prompt /completion request with n_predict=1 (the spec's
     ~15k-token prefill measurement — the short-prompt prefill_tps on run
     records is NOT a substitute) and emit a phase="prefill" record carrying

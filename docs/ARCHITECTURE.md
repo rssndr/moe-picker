@@ -1,6 +1,8 @@
-# MoE flag picker — architecture sketch
+# MoE flag picker — architecture
 
-Draft design. **Nothing built yet.** Companion to `NOTES.md` (same folder).
+Design spec, kept in sync with the implementation (currently through r16;
+per-revision contract log in `SPEC.md`, same folder). Companion to
+`NOTES.md` (same folder) for the why and the validation log.
 
 ## Problem
 
@@ -13,10 +15,10 @@ speed? The decision space:
 | Expert placement | `-ncmoe N` (first N layers' MoE weights on CPU), `-cmoe` (all), `-ngl`, `-ot '<pattern>=CPU/GPU'` | ordinal / pattern |
 | Batch | `-b`, `-ub` | small grid |
 | KV | `--cache-type-k`, `--cache-type-v` (q8_0/q4_0) | small grid, **not quality-neutral** |
-| KV offload | `-nkvo` / `--no-kv-offload` (KV cache kept on CPU, all-or-nothing) | changes VRAM budget **and** RAM-bandwidth ceiling; v0 fixes one setting, records it |
+| KV offload | `-nkvo` / `--no-kv-offload` (KV cache kept on CPU, all-or-nothing); `--kv-spill` models engines that auto-offload KV to RAM when it doesn't fit VRAM (r11) | changes VRAM budget **and** RAM-bandwidth ceiling; fixed one setting per run, recorded |
 | Context | `-c` | input, not free knob |
 | Loading | `--no-mmap`, `--mlock`, load-mode flags | affects load time, not decode |
-| Spec-decode | `--spec-type draft-mtp`, `--spec-draft-cpu-moe`, `--spec-draft-n-cpu-moe` | **phase 2** — multiplies the space |
+| Spec-decode | `--spec-type draft-mtp`, `--spec-draft-cpu-moe`, `--spec-draft-n-cpu-moe` | v2 (delivered r9–r12) — multiplies the space |
 
 ## Non-goals
 
@@ -110,6 +112,25 @@ rather than adding it to the grid. **Correction (pre-v0, verified in
 llama.cpp `common/arg.cpp`): `--cache-ram N` is the server *prompt* cache,
 not KV spill — the KV-to-CPU lever is `-nkvo`.**
 
+Grid extensions added after v0:
+
+- **Spec variants (r9, v2):** `--spec-grid` crosses the frontier with
+  spec-decode variants (`off`, `mtp1cpu`, `mtp3cpu`, `mtp3gpu`); the
+  draft's own KV cache is added to the VRAM budget. Default `auto` (r15):
+  `["off", "mtp3cpu"]` when the model has MTP AND the engine's `--help`
+  advertises spec support (probed, fail-soft).
+- **KV spill (r11):** `--kv-spill` sets `KV_vram = 0` in the budget for
+  engines that auto-offload KV to RAM when it exceeds VRAM headroom
+  (verified live on the distro build; NOT probed automatically —
+  auto-on would guess engine capability and waste OOM visits, so it
+  stays opt-in). Candidates record `kv_location: "ram"`.
+- **Auto `-ot` stems (r13, default ON since r15):** `find_cpu_tensor_stems`
+  detects large always-resident global tensors (≥ `--cpu-tensor-min-mb`,
+  default 512 MB) that no `-ngl`/`-ncmoe` flag moves — e.g. Qwen4's
+  10.73 GiB `per_layer_token_embd` — and emits `-ot <stem>=CPU` variants
+  with exact byte math (0/126 → 9/84 fitting candidates live on Qwen4).
+  `--no-cpu-tensors` disables.
+
 Output: feasible frontier `k ∈ [0..L]` (plus ub/KV cross products that fit).
 This prunes most of the grid *before* any model is loaded — the expensive
 part of benchmarking is load time, so pruning is where the value is.
@@ -131,7 +152,22 @@ calibration — time a full pass over the model's weights (e.g. a
 CPU-resident load or one-token decode) and derive effective bandwidth from
 bytes moved / time — over a synthetic stream/memcpy test. mmap page-fault
 access patterns and hybrid P/E-core scheduling make synthetic bandwidth
-unrepresentative of real expert-weight reads.
+unrepresentative of real expert-weight reads. The implemented probe is an
+experts-on-CPU one-token decode (`-ngl 99 -cmoe`); an all-CPU probe
+(`-ngl 0`) was tried and rejected — CPU compute bottlenecks it (7.4 vs
+18 GB/s curve-implied).
+
+Probe hardening (r15–r16, from live failures): the probe runs
+**automatically** when benchmarking with no known bandwidth source
+(tri-state flag: auto / force / off; explicit `--bw-ram` wins over auto);
+it carries the detected `-ot` stem flags (without them it OOMed on KV
+alloc for models needing the override); it switches to `-nkvo` when its
+KV cache would exceed VRAM headroom; and it is **skipped with an
+explicit message** when model + probe KV would exceed 85% of system RAM
+— a thrashing probe reports bogus bandwidth instead of failing (live:
+Qwen4 29.8 GiB + 5.8 GiB KV vs 31 GiB RAM calibrated a bogus 1.8 GB/s).
+A failed or skipped probe degrades gracefully: the run continues without
+ceiling data, and the header records `bw_ram_source`.
 
 Uses:
 
@@ -161,6 +197,10 @@ Per candidate:
   and the sweep showed first visits ~15% slower than warm repeats of the
   same candidate, which can wrongly dominate them out of the Pareto front.
 - **Warm-up run discarded** (page cache, JIT/compile, clock ramp).
+  `--warmup-runs` (r10, default 1) controls the count. A controlled A/B
+  (regimes 1×8 / 1×256 / 2×256 tokens) **disproved** the hypothesized
+  cold run-1 — spreads ≤1.3 t/s in all regimes — so the default stays 1;
+  the knob exists for sessions where cold runs do appear.
 - **N measured runs, take median** (default N=3–5).
 - **Thermal discipline** — laptop-specific, non-optional:
   - cooldown gap between runs (configurable, default ~20 s) or
@@ -183,7 +223,12 @@ Per candidate:
   like `engine-comparison/bench.py` does. **Caveat (v1):** server t/s
   includes HTTP/scheduling overhead, so "measured vs ceiling" conflates
   protocol overhead with model efficiency — cross-check against
-  `llama-bench` pure decode during v1 calibration before trusting the ratio.
+  `llama-bench` pure decode during v1 calibration before trusting the ratio
+  (done: within ~6%). **Spec telemetry (r12):** measure records carry
+  `draft_n` / `draft_n_accepted` / `accept_rate` for spec candidates;
+  the report labels them ⚡ with acceptance and shows realized speedups
+  vs the same-config off candidate (a predictive spec ceiling would
+  require guessing cost ratios — measurement over prediction).
 - **Load time measured separately** from decode (page-cache state makes load
   cost bimodal; cold-start fans care about it, sustained-decode fans don't —
   report both, don't mix).
@@ -203,22 +248,37 @@ Per candidate:
   `diff runA runB` across builds/models/flags becomes possible (the
   collection-wide gap: no run metadata today).
 - Output: `report.md` (human) + `results.jsonl` (machine) + the recommended
-  llama-server command line, pasteable.
+  llama-server command line, pasteable — written to the report **and
+  printed to the terminal** (r16). Exclusion reasons distinguish
+  dominated / no successful runs / pruned infeasible / missing metrics /
+  no prefill probe / **not benchmarked (`--limit N`)** (r16: feasible but
+  unvisited candidates are labelled as such, not as failures). Under the
+  prefill objective, prefill t/s is sourced from the long-prompt probe
+  records when present (labelled), else the run-record median.
 
-## CLI sketch (draft — names will move)
+## CLI (current — see README for the full list)
 
 ```
-moe-pick --model FILE.gguf --vram-cap 7750 --ctx 32764 \
-         [--engine-bin ~/llama.cpp/build/bin] \
-         [--ub "1024 2048 4096"] [--kv "q8_0 q4_0"] \
-         [--runs 5] [--cooldown 20] [--nkvo] \
-         [--objective decode|balanced|prefill|load] \
-         [--no-spec] [--calibrate-bandwidth] [--prune-by-ceiling] [--json out.jsonl]
+moe-pick --model FILE.gguf --ctx 32764 \
+         [--engine-bin DIR|BIN] [--vram-cap MB] [--vram-reserve-mb 512] \
+         [--ub "1024 2048 4096"] [--kv "q8_0 q4_0"] [--margin-mb 512] \
+         [--runs 3] [--rounds 2] [--cooldown 20] [--warmup-runs 1] \
+         [--n-predict 256] [--extra-flags "..."] [--limit N] [--fit-only] \
+         [--nkvo] [--kv-spill] [--no-warm] \
+         [--cpu-tensors|--no-cpu-tensors] [--cpu-tensor-min-mb 512] \
+         [--spec-grid auto|"off mtp1cpu mtp3cpu mtp3gpu"] \
+         [--objective decode|balanced|prefill|load] [--prefill-file TXT] \
+         [--bw-ram GB/s] [--bw-vram GB/s] [--ceiling-seq-len 128] \
+         [--calibrate-bandwidth|--no-calibrate-bandwidth] \
+         [--prune-by-ceiling] [--prune-margin 0.15] [--out-dir DIR]
 ```
 
-Defaults: objective=decode, no spec-decode (phase 2), KV=q8_0 only unless
-asked (quality caveat), calibration off (hwprobe estimate used, labelled),
-ceiling pruning off (opt-in, v1), nkvo off (KV on GPU).
+Defaults (r14–r15): `--vram-cap` auto-detects (nvidia-smi total minus
+reserve, recorded as `vram_cap_source`; `--model` and `--ctx` stay
+required — usage choices, not hardware facts); `--cpu-tensors` ON;
+`--spec-grid auto` (engine-probed); calibration auto when no bandwidth
+source is known. `--kv-spill` deliberately stays opt-in (engine
+auto-KV-offload cannot be probed via `--help`).
 
 ## Data model (results.jsonl sketch)
 
@@ -230,8 +290,17 @@ ceiling pruning off (opt-in, v1), nkvo off (KV on GPU).
  "fits":true,"resident_mb":7100,"ceiling_tps":31.2,"ceiling_basis":"ram-bandwidth"}
 {"kind":"measure","candidate_id":1,"order":3,"phase":"load|warmup|run|prefill","run":2,
  "ttft_ms":840,"decode_tps":28.9,"prefill_tps":410,"load_s":41.2,
- "vram_peak_mb":7412,"clock_avg_mhz":1305,"throttle":false}
+ "vram_peak_mb":7412,"clock_avg_mhz":1305,"throttle":false,
+ "draft_n":3,"draft_n_accepted":2}  // spec candidates only (r12)
 ```
+
+Since the sketch was written, the run header also records every
+auto-resolution source (`vram_cap_source`, `spec_grid_source`,
+`bw_ram_source`, …) plus `margin_mb`, `limit`, `rounds`, `order`,
+`bench{n_predict, extra_flags, warmup_runs, page_cache_warm_s}` — the
+never-guess rule: every default the tool chose on your behalf is
+recorded. Candidate records gain `kv_location`, spec variant and `-ot`
+stems; spec candidates carry no `ceiling_tps` (unknown acceptance).
 
 ## Risks / open questions
 
@@ -289,6 +358,17 @@ ceiling pruning off (opt-in, v1), nkvo off (KV on GPU).
   draft-KV-aware feasibility; live-validated through the picker itself
   (off 36.7 → mtp3cpu 48.3 t/s, +32%, results/spec-grid-demo/). Spec
   candidates get no ceiling annotation (acceptance rate unknown).
+  **Parts 2–3 delivered (r10–r16), v2 complete:** `--warmup-runs` knob
+  (r10; cold-run-1 A/B disproved, default 1); `--kv-spill` (r11; live:
+  Tiel k=39 @262k = 33.6 t/s with 10.6 GiB KV in RAM); spec telemetry —
+  draft/acceptance fields, ⚡ labels, measured-speedup footnote (r12);
+  auto `-ot <stem>=CPU` variants (r13; Qwen4 0/126 → 9/84 fit); auto
+  `--vram-cap` (r14); auto defaults — cpu-tensors ON, spec-grid auto
+  with engine probe, calibration tri-state (r15); probe hardening +
+  "not benchmarked" label + terminal command print (r16, see stages
+  3/5 above).
 - **v3** — llmp-driven objective: real context distribution → ctx target;
   prefill/decode balance → objective weights; results.jsonl becomes the
   collection-wide record format (see NOTES.md, Interface section).
+  **Deferred** — llmp deepening is being pursued separately; not a
+  moe-picker dependency until then.

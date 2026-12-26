@@ -1,4 +1,4 @@
-"""Analysis: Pareto front, report.md, recommended command. Task D — see V0-BUILD.md (r3)."""
+"""Analysis: Pareto front, report.md, recommended command. Task D — see SPEC.md (r3)."""
 
 import json
 import shlex
@@ -7,7 +7,7 @@ import statistics
 DEFAULT_OBJECTIVE = "decode"
 DEFAULT_PORT = 8181  # fallback when the run header carries no "port" (bench.Server default)
 
-# Metric directions per objective (V0-BUILD.md "Pareto objectives", r3).
+# Metric directions per objective (SPEC.md "Pareto objectives", r3).
 # Each entry is (stat name, "max" | "min").
 OBJECTIVES = {
     "decode": [("decode_tps", "max"), ("vram_peak_mb", "min")],
@@ -18,7 +18,7 @@ OBJECTIVES = {
     "load": [("load_s", "min"), ("vram_peak_mb", "min"), ("decode_tps", "max")],
 }
 
-# Metrics aggregated as medians over phase=="run" measures (V0-BUILD.md).
+# Metrics aggregated as medians over phase=="run" measures (SPEC.md).
 MEDIAN_METRICS = ("decode_tps", "ttft_ms", "prefill_tps", "vram_peak_mb")
 
 
@@ -85,7 +85,7 @@ def _median(values):
 
 
 def _candidate_stats(cid, measures):
-    """Aggregate one candidate's measures per V0-BUILD.md (r3).
+    """Aggregate one candidate's measures per SPEC.md (r3).
 
     Medians over phase=="run" measures without error (null samples skipped,
     warmup discarded); load_s from the first phase=="load" record without
@@ -122,7 +122,7 @@ def _objective_vector(s, metrics, objective):
     """Objective metric values for one candidate's aggregated stats.
 
     For objective "prefill", prefill_tps comes from the phase=="prefill"
-    probe records (V0-BUILD.md r3); every other metric comes from the
+    probe records (SPEC.md r3); every other metric comes from the
     run-record medians.
     """
     vec = {}
@@ -191,7 +191,7 @@ def _analyze(candidates, measures, objective):
 
 
 def pareto_front(candidates: dict, measures: list[dict], objective: str) -> list[int]:
-    """Non-dominated candidate ids per the objective definitions in V0-BUILD.md (r3).
+    """Non-dominated candidate ids per the objective definitions in SPEC.md (r3).
 
     Per candidate: medians over phase=="run" measures without error, load_s
     from the phase=="load" record; for objective "prefill", prefill_tps from

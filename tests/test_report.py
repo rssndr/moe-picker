@@ -1,4 +1,4 @@
-"""Tests for moe_pick.report (Task D, V0-BUILD.md r3). Run from repo root:
+"""Tests for moe_pick.report (Task D, SPEC.md r3). Run from repo root:
 
     python3 -m unittest tests.test_report -v
 

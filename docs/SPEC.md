@@ -1,8 +1,8 @@
-# V0-BUILD.md — v0 build plan & module interfaces
+# SPEC.md — module interfaces & build contract
 
-Build contract for v0. Spec: `ARCHITECTURE.md` (see Phasing). This doc defines
-the interfaces that four parallel coding tasks (A–D) implement against; the
-integrating agent writes `cli.py` afterwards.
+Build contract, originally written for v0's four parallel coding tasks
+(A–D); the revision history below tracks every contract change through
+r16 (v2). Design spec: `ARCHITECTURE.md` (same folder, see Phasing).
 
 Revision history:
 - r2 (post Task B review): `--cache-ram` corrected to `-nkvo` (KV-offload

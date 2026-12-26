@@ -1,4 +1,4 @@
-"""CLI orchestration for moe-picker v0 — see V0-BUILD.md "Integration".
+"""CLI orchestration for moe-picker v0 — see SPEC.md "Integration".
 
 Flow: load_model → enumerate_candidates → write run header + candidate
 records → make_order → execute plan as battery visits (one run_candidate

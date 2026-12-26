@@ -1,8 +1,9 @@
 # moe-picker
 
-Recommend llama.cpp flags for an MoE GGUF under a VRAM cap. **v0.1 built and
-verified on real hardware.** Spec: `ARCHITECTURE.md` · why: `NOTES.md` ·
-module interfaces: `V0-BUILD.md`.
+Recommend llama.cpp flags for an MoE GGUF under a VRAM cap. **v2 built and
+verified on real hardware** (through r16). Design spec:
+`docs/ARCHITECTURE.md` · why + validation log: `docs/NOTES.md` ·
+module interfaces + revision history: `docs/SPEC.md`.
 
 ## Usage
 
@@ -71,7 +72,7 @@ remaining visits of already-measured candidates whose ceiling is more than
 `--prune-margin` (default 15%) below the best measured t/s — candidates
 without ceiling data are never pruned. v1 complete: ceiling model
 validated against the live k-curve and cross-checked against llama-bench
-(server telemetry within ~6% — see NOTES.md validation log).
+(server telemetry within ~6% — see docs/NOTES.md validation log).
 
 **Auto -ot variants (v2.3, default ON since r15):** detects large
 always-resident global tensors (>= `--cpu-tensor-min-mb`, default 512 MB)
@@ -115,17 +116,18 @@ fastest). Skip with `--no-warm`.
    "not benchmarked (--limit N)"), KV=q4_0 quality caveats, recommended
    command — written to `report.md` **and printed to the terminal**.
 
-## Scope (v0.1)
+## Scope
 
 - Supported: routed experts (`-ncmoe`/`-cmoe`) **and shared experts**
   (`ffn_*_shexp` stay GPU-resident under `-ncmoe` — verified against
   `LLM_FFN_EXPS_REGEX`, `common/common.h:1330`; their bytes join the
-  always-resident base), KV quants, `-nkvo`, head_dim cross-checked against
-  tensor shapes.
+  always-resident base), KV quants, `-nkvo`, `--kv-spill`, spec-decode
+  variants, auto `-ot` CPU-tensor stems, bandwidth ceiling + calibration,
+  head_dim cross-checked against tensor shapes.
 - Fail loudly (by design): latent/MLA experts, dense models, unknown
   architectures/ggml types, head_dim metadata-vs-shape conflicts.
-- Not yet: bandwidth ceiling model + calibration (v1), spec-decode (v2),
-  llmp-derived objectives (v3). See `ARCHITECTURE.md` Phasing.
+- Not yet: llmp-derived objectives (v3, deferred). See
+  `docs/ARCHITECTURE.md` Phasing.
 
 ## Development
 

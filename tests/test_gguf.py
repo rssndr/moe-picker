@@ -3,7 +3,7 @@
 Run from the repo root:  python3 -m unittest tests.test_gguf -v
 
 The GGUF fixture builder below constructs valid GGUF bytes per the format
-notes in V0-BUILD.md (verified against ggml/include/gguf.h and
+notes in SPEC.md (verified against ggml/include/gguf.h and
 ggml/src/gguf.cpp in the llama.cpp checkout). Type rows used by the builder
 are hand-copied from the ggml source, not imported from the module under
 test, so n_bytes assertions are an independent calculation.
@@ -174,7 +174,7 @@ class TestHappyPath(GGUFTestCase):
         self.assertEqual(model["expert_used_count"], 2)
         self.assertEqual(model["expert_feed_forward_length"], 64)
         # Absent optional keys: counts default to 0, shape params to null
-        # (per the Interface 1 example in V0-BUILD.md).
+        # (per the Interface 1 example in SPEC.md).
         self.assertEqual(model["expert_shared_feed_forward_length"], 0)
         self.assertIsNone(model["expert_latent_length"])
         self.assertEqual(model["next_predict_count"], 0)
