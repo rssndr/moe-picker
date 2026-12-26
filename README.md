@@ -76,18 +76,22 @@ to the terminal), `logs/` (per-candidate server stderr).
   analytic budget folds compute buffers into `--margin-mb`, but they are
   large and grow with ctx/batch/ub. Before benchmarking, the picker loads
   the largest-ub, highest-need fitting candidate of each spec variant
-  (max 2 per variant, 4 total), runs one warmup completion, measures the
-  VRAM peak, demotes candidates that OOM at load, and adjusts the
-  remaining fit decisions by the measured overhead. Adds one server load
-  per variant to a run. At very large ctx the default margin can still be
-  too small — raise `--margin-mb` if visits OOM.
+  (max 2 per variant, 4 total), runs one warmup completion whose prompt
+  fills the largest batch (sized in tokens via the server's /tokenize
+  endpoint, so CUDA's large-batch working memory is actually allocated),
+  measures the VRAM peak, demotes candidates that OOM at load, and
+  adjusts the remaining fit decisions by the measured overhead. Adds one
+  server load per variant to a run. At very large ctx the default margin
+  can still be too small — raise `--margin-mb` if visits OOM.
 - **Bandwidth ceiling** — with `--bw-ram`/`--bw-vram` (auto-calibrated by
   default), every candidate gets a predicted decode ceiling; the report
   shows a `vs ceiling` column. ≥90% of ceiling means bandwidth-bound:
   stop tuning flags. The model is additive (t = ram/BW_ram +
-  vram/BW_vram) and calibration is two-probe (r22): both bandwidths
-  are solved from measurements, so no `--bw-ram`/`--bw-vram` guessing
-  is needed on default runs. **Validation scope: short sequences
+  vram/BW_vram) and calibration is three-probe (r23): both bandwidths
+  are solved from measurements (median of 3 runs per probe) and the
+  solve is verified by its residual — fit error >5% skips ceilings with
+  a reason — so no `--bw-ram`/`--bw-vram` guessing is needed on default
+  runs. **Validation scope: short sequences
   (<=32k context) on 35B-class hybrid MoE models** — k-sweep-verified
   on Sage and Qwen4 (r21/r22). At long sequence lengths attention
   compute adds an unmodeled term (measured: ~17% t/s drop at 60k

@@ -250,6 +250,26 @@ class Server:
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise BenchError(f"POST /completion failed: {e}") from e
 
+    def tokenize(self, text: str, timeout_s: float = 60.0) -> int:
+        """POST /tokenize {"content": text}; return the token count.
+
+        Used to size the pre-flight warmup prompt in TOKENS (r23,
+        review round 4 item 2) instead of guessing from character
+        counts — the r22 guess could fall short of max(ub) tokens, so
+        CUDA's large-batch working memory was never allocated. Raises
+        BenchError on HTTP/JSON failure; callers fall back to a char
+        heuristic and record that they did.
+        """
+        req = urllib.request.Request(
+            self._url("/tokenize"), data=json.dumps({"content": text}).encode(),
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                body = json.loads(resp.read().decode())
+            return len(body["tokens"])
+        except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+            raise BenchError(f"POST /tokenize failed: {e}") from e
+
 
 class _SamplerUnavailable(Exception):
     """Internal: nvidia-smi cannot be used at all (recorded, not raised)."""

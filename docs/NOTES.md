@@ -514,3 +514,57 @@ Qwen4-35B-A3B-UD-IQ4_XS (qwen4exp: indexer cache, MTP layer, IQ4_XS)
 - README now states the validation scope explicitly: short sequences
   (<=32k) on 35B-class hybrid MoE models; long-ctx ceilings remain
   optimistic estimates (attention compute unmodeled).
+
+## External review round 4 (r23) — validation log
+
+### Item 1 — three-probe verified calibration (noise sensitivity)
+
+The reviewer simulated the r22 two-probe exact solve at 2% probe noise:
+BW_ram landed 25–33.5 GB/s and BW_vram 104–211 GB/s (5th–95th
+percentile) — an exact 2-point solve fits noise exactly and the
+det/scale guard (0.05) never triggered (Sage k=41 vs k=30 gives ~23%).
+Fixes implemented:
+
+- Each probe is now the MEDIAN of 3 measured runs (warmup + 3),
+  like the main benchmark. Live proof this matters: probe A's runs on
+  Sage were [14.88, 34.55, 34.27] t/s — the first measured run after
+  warmup was still cold (clocks ramping) at less than half speed; the
+  median rejected it.
+- Up to two extra probes (low + middle fitting k, then fallbacks)
+  give >=3 equations for 2 unknowns: least squares solves BOTH
+  bandwidths and the leftover residual VERIFIES the solve
+  (fit_error_pct). >5% or implausible ranges -> recorded as
+  unverified, single-probe r21 fallback, ceilings skipped with the
+  reason. A 2-probe exact solve is recorded as
+  "exact-2pt-unverified" and NOT trusted (it fits noise exactly).
+- An explicit --bw-vram keeps the r21/r22 single-probe additive
+  correction — extra probes only run in auto mode (their solve would
+  otherwise override the correction the user asked for).
+- Ceiling skip rules reordered: the calibration outcome (fit error /
+  unverified solve) is a more relevant reason than the hwprobe-peak
+  fallback, which now only fires when calibration did not resolve
+  BW_vram at all.
+
+Live validation (Sage @32k q8_0 ub=2048, default flags, limit 2):
+probes -cmoe + k in [30, 35] -> BW_ram 30.6 GB/s, BW_vram 129.06 GB/s,
+fit error 1.11% (<=5% -> solved, ceilings annotated on all 42 off
+candidates). Consistent with the r22 two-probe live values (28.2 /
+165) and the independent k-sweep fit (28.5 / 140) within noise.
+
+### Item 2 — pre-flight warmup sized in tokens via /tokenize
+
+The r22 char-count guess (max_ub // 40 + 2 copies of BENCH_PROMPT)
+could fall short of max(ub) tokens (~3500 vs 4096 at 1.3 tokens/word),
+so CUDA's large-batch working memory was never allocated. Fix:
+`Server.tokenize` (POST /tokenize) + `_batch_filling_prompt` extends
+the warmup base (prefill text or bench prompt) by doubling with a
+tokenize check after each step, single-copy top-ups near the cap, so
+the prompt reaches >= min(max ub, ctx-128) tokens without overflowing
+the context (cap ctx-64). Any tokenize failure (old engine, odd
+response, mid-growth error) falls back to a recorded char heuristic —
+a tokenize failure must never demote a candidate. Live validation:
+the header records source "tokenize", 3585 tokens >= 2048 min on Sage
+@32k ub=2048; the mtp3cpu pre-flight candidates demoted honestly on a
+real 644 MiB draft-compute-buffer OOM at load.
+
+Test count: 295 (was 284 at r22).

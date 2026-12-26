@@ -151,9 +151,11 @@ def _run_bw_probe(engine_bin: str, model: dict, port: int,
     """One bandwidth probe server load (r22 refactor of calibrate_bw_ram).
 
     moe_flags are the placement flags ("-cmoe" or "-ncmoe k"); ncmoe is
-    the k used for active_bytes (L for -cmoe). Returns a dict with tps,
-    load_s and the active bytes for that placement. Raises BenchError on
-    load/request failure.
+    the k used for active_bytes (L for -cmoe). Returns a dict with tps
+    (MEDIAN of 3 measured runs — r23 review round 4 item 1: a single
+    measured completion makes the two/three-probe solve noise-sensitive),
+    the individual run tps values, load_s and the active bytes for that
+    placement. Raises BenchError on load/request failure.
     """
     probe_flags = (["-ngl", str(model["block_count"] + 1)] + moe_flags
                    + list(ot_flags) + (["-nkvo"] if nkvo else []))
@@ -162,16 +164,20 @@ def _run_bw_probe(engine_bin: str, model: dict, port: int,
     try:
         load_s = server.start(probe_flags, log_path)
         server.complete(prompt, n_predict=min(32, n_predict))  # warmup
-        resp = server.complete(prompt, n_predict=n_predict)
-        tps = parse_timings(resp)["decode_tps"]
-        if not tps:
-            raise BenchError("calibration probe produced no decode t/s")
+        runs = []
+        for _ in range(3):  # r23: median of 3, like the main benchmark
+            resp = server.complete(prompt, n_predict=n_predict)
+            tps = parse_timings(resp)["decode_tps"]
+            if not tps:
+                raise BenchError("calibration probe produced no decode t/s")
+            runs.append(tps)
+        tps = sorted(runs)[1]  # median of 3
         cand = {"ncmoe": ncmoe, "kv": kv_type}
         # RAM-side active bytes must match the probe's KV placement so the
         # bw estimate stays consistent with spill-candidate annotation.
         active = active_bytes(model, cand, nkvo=nkvo, seq_len=n_predict)
-        return {"tps": tps, "load_s": load_s, "active": active,
-                "ncmoe": ncmoe}
+        return {"tps": tps, "runs": [round(r, 2) for r in runs],
+                "load_s": load_s, "active": active, "ncmoe": ncmoe}
     finally:
         server.stop()
 
@@ -186,19 +192,22 @@ def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[s
                      prompt: str = BENCH_PROMPT) -> tuple[float, dict]:
     """Active calibration of the additive ceiling model's bandwidths (r22).
 
-    TWO-PROBE (r22, review round 3 item 1): probe A runs -cmoe (all routed
-    experts on CPU — RAM-side dominant) and probe B runs -ncmoe k_B at the
-    lowest fitting k (VRAM-side dominant). Each token's time is
-    t = ram/BW_ram + vram/BW_vram, so two probes give two equations and
-    BOTH bandwidths are solved from measurements — no guessed BW_vram:
-        [ram_A vram_A] [1/BW_ram]   [t_A]
-        [ram_B vram_B] [1/BW_vram] = [t_B]
-    Guards: conditioning (det relative to the products), positivity and
+    THREE-PROBE (r22/r23, review round 3 item 1 + round 4 item 1): probe A
+    runs -cmoe (all routed experts on CPU — RAM-side dominant) and up to
+    two extra probes run -ncmoe at low + middle fitting k (VRAM-side
+    dominant), each the MEDIAN of 3 measured runs. Each token's time is
+    t = ram/BW_ram + vram/BW_vram, so 3 probes give 3 equations for 2
+    unknowns: least squares solves BOTH bandwidths from measurements and
+    the leftover residual VERIFIES the solve (fit_error_pct; > 5% means
+    the model does not fit and the cli skips ceilings). A 2-probe exact
+    solve fits noise exactly and is recorded as unverified (fall-through
+    to the single-probe path). Guards: conditioning, positivity and
     plausible ranges; on any failure it falls back to the single-probe
     path below. probe_b_ncmoe is a list of candidate k values tried in
-    order until one loads (the lowest analytic-fitting k can OOM at load
-    at long ctx — the analytic budget folds compute buffers into the
-    margin); None/empty selects the single-probe path directly.
+    order until two distinct ones load (the lowest analytic-fitting k
+    can OOM at load at long ctx — the analytic budget folds compute
+    buffers into the margin); None/empty selects the single-probe path
+    directly.
 
     SINGLE-PROBE path (r21): probe A only. BW_eff = active RAM bytes x
     measured t/s is the IMPLIED bandwidth, which underestimates true
@@ -234,53 +243,108 @@ def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[s
                              "active_vram_bytes": round(pa["active"].get("vram", 0))},
                 "bw_ram_implied_gbs": round(bw_implied, 2)})
 
-    # --- probe B: lowest fitting k (VRAM-side dominant), optional ---
-    pb = None
-    k_b_used = None
+    # --- extra probes (r23, review round 4 item 1): up to 2 distinct k
+    # values from the candidate list (low + middle fitting k), each tried
+    # until one loads. With probe A that gives up to 3 equations for 2
+    # unknowns — the leftover residual VERIFIES the solve (a 2-probe
+    # exact solve fits noise exactly and cannot be checked). ---
+    extras = []
     tried = []
     for k_b in (probe_b_ncmoe or []):
-        if k_b >= L:
+        if k_b >= L or any(p["ncmoe"] == k_b for p in extras):
             continue
+        if len(extras) >= 2:
+            break
         try:
             pb = _run_bw_probe(engine_bin, model, port, base_flags, kv_type,
                                n_predict,
                                log_path.replace(".log", f"-b{k_b}.log"),
                                ["-ncmoe", str(k_b)], k_b, ot, nkvo, sampling,
                                prompt)
-            k_b_used = k_b
-            break
+            extras.append(pb)
         except BenchError as e:
             tried.append(f"k={k_b}: {e}")
-    if pb is None and tried:
-        info["two_probe"] = ("probe B failed (" + "; ".join(tried)
-                             + "); single-probe fallback")
-    if pb is not None:
-        t_b = 1.0 / pb["tps"]
-        r_b = pb["active"]["ram"] / 1e9
-        v_b = pb["active"].get("vram", 0) / 1e9
-        det = r_a * v_b - r_b * v_a
-        scale = abs(r_a * v_b) + abs(r_b * v_a)
-        info["probe_b"] = {"config": f"-ncmoe {k_b_used}",
-                           "decode_tps": round(pb["tps"], 2),
-                           "load_s": round(pb["load_s"], 1),
-                           "active_ram_bytes": round(pb["active"]["ram"]),
-                           "active_vram_bytes": round(pb["active"].get("vram", 0))}
-        if abs(det) < 0.05 * scale:
-            info["two_probe"] = (f"ill-conditioned (det {det:.4f} vs scale "
-                                 f"{scale:.4f}); single-probe fallback")
+    probes = [pa] + extras
+    if tried:
+        info["probe_failures"] = tried
+    if not extras and (probe_b_ncmoe or tried):
+        info["two_probe"] = ("no extra probe loaded; single-probe fallback"
+                             + (f" ({'; '.join(tried)})" if tried else ""))
+
+    if len(probes) >= 2:
+        names = ["probe_a", "probe_b", "probe_c"]
+        for name, p in zip(names, probes):
+            info[name] = {
+                "config": ("-cmoe" if p is pa else f"-ncmoe {p['ncmoe']}"),
+                "decode_tps": round(p["tps"], 2),
+                "runs": p["runs"],
+                "load_s": round(p["load_s"], 1),
+                "active_ram_bytes": round(p["active"]["ram"]),
+                "active_vram_bytes": round(p["active"].get("vram", 0))}
+        rs = [p["active"]["ram"] / 1e9 for p in probes]
+        vs = [p["active"].get("vram", 0) / 1e9 for p in probes]
+        ts = [1.0 / p["tps"] for p in probes]
+
+        if len(probes) >= 3:
+            # least squares over all probes (r23): u = 1/BW_ram,
+            # w = 1/BW_vram; minimize sum (t_i - r_i*u - v_i*w)^2
+            sr2 = sum(r * r for r in rs)
+            srv = sum(r * v for r, v in zip(rs, vs))
+            sv2 = sum(v * v for v in vs)
+            srt = sum(r * t for r, t in zip(rs, ts))
+            svt = sum(v * t for v, t in zip(vs, ts))
+            det = sr2 * sv2 - srv * srv
+            if det <= 1e-12 * sr2 * sv2:
+                info["two_probe"] = ("ill-conditioned normal matrix; "
+                                     "single-probe fallback")
+            else:
+                u = (srt * sv2 - svt * srv) / det
+                w = (sr2 * svt - srv * srt) / det
+                x = 1.0 / u if u > 0 else None
+                y = 1.0 / w if w > 0 else None
+                rels = ([(t - (r * u + v * w)) / t
+                         for r, v, t in zip(rs, vs, ts)]
+                        if u > 0 and w > 0 else None)
+                rms = (sum(e * e for e in rels) / len(rels)) ** 0.5 \
+                    if rels else None
+                if rms is not None:
+                    info["fit_error_pct"] = round(rms * 100, 2)
+                if (x and y and 3 <= x <= 200 and 10 <= y <= 3000
+                        and rms is not None and rms <= 0.05):
+                    info["two_probe"] = "solved"
+                    info["bw_vram_gbs_measured"] = round(y, 2)
+                    info["bw_ram_gbs"] = round(x, 2)
+                    info["bw_correction"] = "three-probe least-squares solve"
+                    return x, info
+                info["two_probe"] = (
+                    f"unverified solve (BW_ram={x and round(x, 2)}, "
+                    f"BW_vram={y and round(y, 2)}, fit error "
+                    f"{info.get('fit_error_pct')}%); single-probe fallback")
+                info["two_point_solve"] = {"bw_ram_gbs": x and round(x, 2),
+                                           "bw_vram_gbs": y and round(y, 2)}
         else:
-            inv_x = (t_a * v_b - t_b * v_a) / det   # 1/BW_ram
-            inv_y = (r_a * t_b - r_b * t_a) / det   # 1/BW_vram
-            x = 1.0 / inv_x if inv_x > 0 else None
-            y = 1.0 / inv_y if inv_y > 0 else None
-            if x and y and 3 <= x <= 200 and 10 <= y <= 3000:
-                info["two_probe"] = "solved"
-                info["bw_vram_gbs_measured"] = round(y, 2)
-                info["bw_ram_gbs"] = round(x, 2)
-                info["bw_correction"] = "two-probe solve"
-                return x, info
-            info["two_probe"] = (f"implausible solve (BW_ram={x}, "
-                                 f"BW_vram={y}); single-probe fallback")
+            # exact 2-point solve (r22) — fits noise exactly, UNVERIFIABLE:
+            # record it but fall through to the single-probe path so the
+            # cli skip rule can refuse unverified ceilings (r23).
+            t_a, t_b = ts[0], ts[1]
+            r_a, v_a = rs[0], vs[0]
+            r_b, v_b = rs[1], vs[1]
+            det = r_a * v_b - r_b * v_a
+            scale = abs(r_a * v_b) + abs(r_b * v_a)
+            if abs(det) >= 0.05 * scale:
+                inv_x = (t_a * v_b - t_b * v_a) / det
+                inv_y = (r_a * t_b - r_b * t_a) / det
+                x = 1.0 / inv_x if inv_x > 0 else None
+                y = 1.0 / inv_y if inv_y > 0 else None
+                if x and y and 3 <= x <= 200 and 10 <= y <= 3000:
+                    info["two_probe"] = "exact-2pt-unverified"
+                    info["two_point_solve"] = {"bw_ram_gbs": round(x, 2),
+                                               "bw_vram_gbs": round(y, 2)}
+                else:
+                    info["two_probe"] = (f"implausible 2-point solve "
+                                         f"(BW_ram={x}, BW_vram={y})")
+            else:
+                info["two_probe"] = "ill-conditioned 2-point solve"
 
     # --- single-probe path (r21) ---
     bw = bw_implied
@@ -500,11 +564,71 @@ def _ram_total_bytes() -> int | None:
     return None
 
 
+def _batch_filling_prompt(server, base: str, min_tokens: int,
+                          max_tokens: int = 0) -> tuple[str, dict]:
+    """Extend `base` by repetition until the server tokenizes it to at
+    least min_tokens (r23, review round 4 item 2).
+
+    The r22 char-count guess (max_ub // 40 + 2 copies of BENCH_PROMPT)
+    could fall short of max(ub) tokens — measured ~3500 vs 4096 at 1.3
+    tokens/word — so CUDA's large-batch working memory was never
+    allocated and a later long prefill could OOM after the pre-flight
+    passed. Count tokens with the server's own /tokenize endpoint
+    instead of guessing. Growth doubles the prompt with a tokenize
+    check after each step, falling back to single-copy top-ups near
+    max_tokens so the warmup itself never overflows the context.
+    When /tokenize is unavailable the fallback is a char heuristic
+    (4 chars/token, capped at 4M chars) — recorded, not silent.
+    Returns (prompt, info); info records the source and token count.
+    """
+    info = {"base_chars": len(base), "min_tokens": min_tokens}
+    if min_tokens <= 0:
+        info["source"] = "base-alone"
+        return base, info
+
+    def _tok(text: str) -> int:
+        n = server.tokenize(text)
+        if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+            raise BenchError(f"unexpected /tokenize response: {n!r}")
+        return n
+
+    try:
+        n = _tok(base)
+        if n >= min_tokens:
+            info.update({"source": "tokenize", "tokens": n})
+            return base, info
+        prompt, n_cur = base, n
+        while n_cur < min_tokens:
+            cand = prompt + prompt  # double
+            n_cand = _tok(cand)
+            if max_tokens and n_cand > max_tokens:
+                cand = prompt + base  # top up one copy at a time instead
+                n_cand = _tok(cand)
+                if max_tokens and n_cand > max_tokens:
+                    break  # cannot grow further without overflowing ctx
+            prompt, n_cur = cand, n_cand
+        info.update({"source": "tokenize", "tokens": n_cur})
+        return prompt, info
+    except BenchError as e:
+        # No usable /tokenize (old engine, odd response, or a failure
+        # mid-growth — which must NOT demote the candidate): char
+        # heuristic, 4 chars/token, capped at 4M chars — recorded.
+        target = 4 * min_tokens
+        prompt = base
+        while len(prompt) < target and len(prompt) < 4 * 1024 * 1024:
+            prompt += base
+        info.update({"source": "char-heuristic (no /tokenize)",
+                     "tokenize_error": str(e)})
+        return prompt, info
+
+
 def _preflight_vram(engine_bin: str, model: dict, port: int,
                     base_flags: list[str], candidate: dict,
                     log_path: str, gpu_index: int = 0,
                     sampling: dict | None = None,
-                    warmup_prompt: str | None = None) -> dict:
+                    warmup_base: str | None = None,
+                    min_warmup_tokens: int = 0,
+                    max_warmup_tokens: int = 0) -> dict:
     """Load one fitting candidate; measure actual VRAM (r18, r19, r20).
 
     The analytic budget folds the compute buffer into margin_mb, but the
@@ -533,13 +657,16 @@ def _preflight_vram(engine_bin: str, model: dict, port: int,
     SECOND request, not at load), so a reading 1 s after /health
     underestimates.
 
-    r22 (review round 3 item 2): the warmup completion must FILL the
-    batch — CUDA's large-batch working memory only appears when a prompt
-    fills a batch, so a ~30-token prompt never triggers it at ub=4096
-    and a later long-prefill probe can still OOM after the pre-flight
-    passed. warmup_prompt is the prefill file's text when given,
-    otherwise a generated prompt of at least max(ub) tokens (the
-    caller passes it).
+    r22/r23 (review round 3 item 2 + round 4 item 2): the warmup
+    completion must FILL the batch — CUDA's large-batch working memory
+    only appears when a prompt fills a batch, so a ~30-token prompt
+    never triggers it at ub=4096 and a later long-prefill probe can
+    still OOM after the pre-flight passed. warmup_base is the prefill
+    file's text when given, otherwise the bench prompt; it is extended
+    to at least min_warmup_tokens TOKENS via the server's /tokenize
+    endpoint (never a char-count guess — that fell short of max(ub)),
+    capped at max_warmup_tokens so the warmup itself fits the context.
+    The achieved count and source are recorded in the result dict.
 
     Returns a dict recorded in the run header; load failures degrade to a
     warning (the bench records OOMs honestly per candidate anyway).
@@ -557,10 +684,15 @@ def _preflight_vram(engine_bin: str, model: dict, port: int,
                     sampling=sampling)
     try:
         server.start(candidate["flags"], log_path)
-        # r20/r22: measure after one warmup completion — VRAM grows
+        # r20/r23: measure after one warmup completion — VRAM grows
         # during inference (CUDA working memory), not just at load; the
-        # warmup prompt must fill the batch (r22 item 2).
-        server.complete(warmup_prompt or BENCH_PROMPT, n_predict=32)
+        # warmup prompt must fill the batch (sized in tokens via
+        # /tokenize, r23 item 2).
+        warmup_prompt, warmup_info = _batch_filling_prompt(
+            server, warmup_base or BENCH_PROMPT,
+            min_warmup_tokens, max_warmup_tokens)
+        out["warmup"] = warmup_info
+        server.complete(warmup_prompt, n_predict=32)
         used = 0
         for _ in range(3):  # peak of several samples, not a single reading
             used = max(used, _detect_vram_mb(gpu_index)[1])
@@ -758,16 +890,34 @@ def main(argv=None) -> int:
             if probe_nkvo:
                 print("moe-pick: probe KV exceeds VRAM headroom -> probing "
                       "with -nkvo (KV in RAM)", file=sys.stderr)
-            # Probe B candidates (r22): the lowest fitting off-variant k
-            # values (VRAM-side dominant), tried in order until one loads
-            # — the lowest analytic-fitting k can OOM at load at long ctx.
-            probe_b_ks = sorted({c["ncmoe"] for c in candidates
-                                 if c["fits"] and c.get("spec") in (None, "off")
-                                 and c["ncmoe"] < model["block_count"]})[:3]
-            print("moe-pick: calibrating bandwidths (two-probe: -cmoe"
-                  + (f" + -ncmoe k in {probe_b_ks}" if probe_b_ks else "")
-                  + ")...", file=sys.stderr)
+            # Extra-probe candidates (r22/r23): low + middle fitting
+            # off-variant k values (VRAM-side dominant), then fallbacks —
+            # tried in order until two distinct ones load (the lowest
+            # analytic-fitting k can OOM at load at long ctx). With probe
+            # A (-cmoe) that gives 3 equations for 2 unknowns so the
+            # solve can be verified by its residual (r23).
+            fit_ks = sorted({c["ncmoe"] for c in candidates
+                             if c["fits"] and c.get("spec") in (None, "off")
+                             and c["ncmoe"] < model["block_count"]})
+            if fit_ks:
+                low = fit_ks[0]
+                mid = fit_ks[len(fit_ks) // 2]
+                probe_b_ks = ([low, mid]
+                              + [k for k in fit_ks if k not in (low, mid)][:2])
+            else:
+                probe_b_ks = []
+            print("moe-pick: calibrating bandwidths (probes: -cmoe"
+                  + (f" + -ncmoe k in {probe_b_ks}"
+                     if probe_b_ks and bw_vram_flag is None else "")
+                  + (")..." if bw_vram_flag is None else
+                     " only, --bw-vram given -> additive correction)..."),
+                  file=sys.stderr)
             try:
+                # An explicit --bw-vram keeps the single-probe additive
+                # correction (r21/r22): the extra probes only run in auto
+                # mode, where their verified solve measures BOTH
+                # bandwidths — with a flag the solve would override the
+                # correction the user asked for.
                 bw_ram, calibration = calibrate_bw_ram(
                     engine_bin, model, args.port,
                     ["-c", str(args.ctx), "-np", "1"] + batch_flags + extra_flags,
@@ -775,7 +925,9 @@ def main(argv=None) -> int:
                     os.path.join(logs_dir, "calibration.log"),
                     ot_flags=ot_probe_flags, nkvo=probe_nkvo,
                     sampling=sampling, bw_vram_gbs=bw_vram_flag,
-                    probe_b_ncmoe=probe_b_ks, prompt=bench_prompt)
+                    probe_b_ncmoe=(probe_b_ks if bw_vram_flag is None
+                                   else None),
+                    prompt=bench_prompt)
             except BenchError as e:
                 # A failed probe must not kill the run: continue without
                 # ceiling data (same degrade-don't-guess philosophy as the
@@ -789,9 +941,11 @@ def main(argv=None) -> int:
                 msg = (f"moe-pick: calibrated BW_ram = {bw_ram:.1f} GB/s "
                        f"(probe A {pa.get('decode_tps')} t/s")
                 if calibration.get("two_probe") == "solved":
-                    msg += (f", probe B {calibration.get('probe_b', {}).get('decode_tps')}"
-                            f" t/s -> measured BW_vram = "
-                            f"{calibration['bw_vram_gbs_measured']} GB/s")
+                    n_probes = len([k for k in ("probe_a", "probe_b", "probe_c")
+                                    if k in calibration])
+                    msg += (f", {n_probes} probes -> measured BW_vram = "
+                            f"{calibration['bw_vram_gbs_measured']} GB/s, "
+                            f"fit error {calibration.get('fit_error_pct')}%")
                 elif "bw_ram_implied_gbs" in calibration:
                     msg += (f", implied {calibration['bw_ram_implied_gbs']} GB/s, "
                             f"{calibration.get('bw_correction')}")
@@ -800,10 +954,30 @@ def main(argv=None) -> int:
     # --- final BW_vram resolution + ceiling skip rule (r22) ---
     bw_vram = bw_vram_flag
     bw_vram_source = "flag" if bw_vram_flag is not None else None
-    if bw_vram is None and calibration is not None \
-            and calibration.get("bw_vram_gbs_measured") is not None:
+    if (bw_vram is None and calibration is not None
+            and calibration.get("two_probe") == "solved"
+            and calibration.get("bw_vram_gbs_measured") is not None):
         bw_vram = calibration["bw_vram_gbs_measured"]
         bw_vram_source = "calibration"
+    # Skip rules, most specific reason first: the calibration outcome
+    # (fit error / unverified solve) matters more than the hwprobe-peak
+    # fallback, which is only reached when calibration did not resolve
+    # BW_vram at all.
+    if (ceiling_skip_reason is None and calibration is not None
+            and calibration.get("fit_error_pct") is not None
+            and calibration["fit_error_pct"] > 5.0):
+        ceiling_skip_reason = (
+            f"calibration fit error {calibration['fit_error_pct']}% > 5% — "
+            f"the additive model does not fit the probes; pass --bw-ram/"
+            f"--bw-vram explicitly if you want ceilings anyway")
+    if (ceiling_skip_reason is None and bw_ram is not None
+            and bw_ram_source in ("calibration", "auto-calibration")
+            and calibration is not None
+            and calibration.get("two_probe") != "solved"
+            and not str(calibration.get("bw_correction", "")).startswith("additive")):
+        ceiling_skip_reason = ("BW_ram is the probe's uncorrected implied "
+                               "value or an unverified solve; pass "
+                               "--bw-vram or enable three-probe calibration")
     if bw_vram is None:
         gpus = (machine.get("hwprobe") or {}).get("gpus") or []
         primary = next((g for g in gpus if g.get("primary")), gpus[0] if gpus else None)
@@ -814,20 +988,13 @@ def main(argv=None) -> int:
             # calibration point). Skip the ceiling and say why instead of
             # showing a misleading one.
             bw_vram_source = "hwprobe-peak"
-            ceiling_skip_reason = (
-                f"BW_vram only available as the hwprobe peak estimate "
-                f"({primary['bandwidth_gb_s']} GB/s); with the additive "
-                f"ceiling model that overestimates low-ncmoe ceilings. "
-                f"Pass --bw-vram <effective GB/s> or enable calibration "
-                f"(two-probe measures it)")
-    if (ceiling_skip_reason is None and bw_ram is not None
-            and bw_ram_source in ("calibration", "auto-calibration")
-            and calibration is not None
-            and calibration.get("two_probe") != "solved"
-            and not str(calibration.get("bw_correction", "")).startswith("additive")):
-        ceiling_skip_reason = ("BW_ram is the probe's uncorrected implied "
-                               "value; pass --bw-vram or enable two-probe "
-                               "calibration")
+            if ceiling_skip_reason is None:
+                ceiling_skip_reason = (
+                    f"BW_vram only available as the hwprobe peak estimate "
+                    f"({primary['bandwidth_gb_s']} GB/s); with the additive "
+                    f"ceiling model that overestimates low-ncmoe ceilings. "
+                    f"Pass --bw-vram <effective GB/s> or enable calibration "
+                    f"(three-probe measures it)")
     if ceiling_skip_reason:
         print(f"moe-pick: ceiling annotations skipped: {ceiling_skip_reason}",
               file=sys.stderr)
@@ -890,12 +1057,16 @@ def main(argv=None) -> int:
     if args.prefill_file:
         with open(args.prefill_file, encoding="utf-8") as f:
             prefill_prompt = f.read()
-    # Pre-flight warmup prompt (r22 item 2): the prefill text when given,
-    # otherwise BENCH_PROMPT repeated to at least max(ub) tokens
-    # (~4 chars/token) so the warmup completion fills the largest batch
-    # and CUDA's large-batch working memory is actually allocated.
+    # Pre-flight warmup prompt (r23, review round 4 item 2): the prefill
+    # text when given, otherwise the bench prompt; _preflight_vram extends
+    # it to at least max(ub) TOKENS via the server's /tokenize endpoint
+    # (the r22 char-count guess could fall short) so the warmup completion
+    # fills the largest batch and CUDA's large-batch working memory is
+    # actually allocated. Capped below ctx so the warmup itself fits.
     max_ub = max(ub_grid)
-    warmup_prompt = prefill_prompt or (bench_prompt * (max_ub // 40 + 2))
+    warmup_base = prefill_prompt or bench_prompt
+    min_warmup_tokens = max(1, min(max_ub, args.ctx - 128))
+    max_warmup_tokens = max(min_warmup_tokens, args.ctx - 64)
 
     preflight = None
     if not args.fit_only and not args.no_preflight \
@@ -933,7 +1104,9 @@ def main(argv=None) -> int:
                 pf = _preflight_vram(
                     engine_bin, model, args.port, pf_base, worst,
                     os.path.join(logs_dir, f"preflight-{worst['id']}.log"),
-                    sampling=sampling, warmup_prompt=warmup_prompt)
+                    sampling=sampling, warmup_base=warmup_base,
+                    min_warmup_tokens=min_warmup_tokens,
+                    max_warmup_tokens=max_warmup_tokens)
                 attempts.append(pf)
                 if pf["load_ok"]:
                     overhead_by_variant[variant] = pf["overhead_mb"]

@@ -5,6 +5,25 @@ Build contract, originally written for v0's four parallel coding tasks
 r19. Design spec: `ARCHITECTURE.md` (same folder, see Phasing).
 
 Revision history:
+- r23 (review round 4): (1) THREE-PROBE verified calibration — each
+  probe is the MEDIAN of 3 measured runs (`_run_bw_probe` returns the
+  runs list); `calibrate_bw_ram` runs up to two extra probes (low +
+  middle fitting k, then fallbacks) and solves BOTH bandwidths by least
+  squares over >=3 probes, VERIFIED by the residual (info records
+  fit_error_pct; >5% or implausible ranges -> recorded as unverified
+  and the single-probe r21 path is used). A 2-probe exact solve fits
+  noise exactly, so it is recorded as "exact-2pt-unverified" and NOT
+  trusted. An explicit --bw-vram keeps the single-probe additive
+  correction (extra probes only run in auto mode). Ceiling skip rules
+  reordered: calibration outcome (fit error / unverified solve) before
+  the hwprobe-peak fallback. (2) Pre-flight warmup sized in TOKENS:
+  `Server.tokenize` (POST /tokenize) + `_batch_filling_prompt` extends
+  the warmup base (prefill text or bench prompt) to >= min_warmup_tokens
+  (= min(max ub, ctx-128)) via /tokenize with doubling growth capped at
+  max_warmup_tokens (ctx-64); char-heuristic fallback (recorded) when
+  /tokenize is unavailable. `_preflight_vram` gains warmup_base /
+  min_warmup_tokens / max_warmup_tokens (was warmup_prompt); the
+  achieved count and source are recorded in the preflight header.
 - r22 (review round 3): (1) TWO-PROBE calibration — `calibrate_bw_ram`
   gains `probe_b_ncmoe` (list of k values tried in order until one
   loads) and solves BOTH bandwidths from measurements via the 2x2

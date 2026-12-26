@@ -182,16 +182,20 @@ calibration probe's implied BW_ram is corrected to true BW_ram via
 1/BW_ram = 1/implied − (vram/ram)/BW_vram (live: implied 21.7 ->
 corrected 29.6 GB/s, within 4% of the k-sweep fit 28.5).
 
-**Calibration (r22, two-probe):** probe A (-cmoe, RAM-side dominant)
-plus probe B (lowest fitting k, VRAM-side dominant) solve BOTH
-bandwidths from measurements via the 2x2 system t = ram/BW_ram +
-vram/BW_vram — no guessed defaults (live: Sage BW_ram 28.2 /
-BW_vram 165 GB/s, matching the independent k-sweep fit). Guards:
-conditioning, positivity, plausible ranges; single-probe fallback
-(r21 correction path) when probe B cannot load or the solve is
-implausible. When BW_vram would come only from the hwprobe PEAK
-estimate, or BW_ram is uncorrected implied, ceilings are SKIPPED with
-an explicit reason rather than guessed. Validation scope: short
+**Calibration (r23, three-probe verified):** probe A (-cmoe, RAM-side
+dominant) plus up to two extra probes (low + middle fitting k,
+VRAM-side dominant), each the MEDIAN of 3 measured runs, solve BOTH
+bandwidths from measurements by least squares over t = ram/BW_ram +
+vram/BW_vram — no guessed defaults — and the leftover residual
+VERIFIES the solve (fit_error_pct; live: Sage BW_ram 30.6 / BW_vram
+129 GB/s, fit error 1.11%, matching the independent k-sweep fit;
+the median rejected a cold first run of 14.9 vs 34.5 t/s). A 2-probe
+exact solve fits noise exactly, so it is recorded as unverified and
+not trusted; fit error >5% or implausible ranges fall back to the
+single-probe r21 path. An explicit --bw-vram keeps the single-probe
+additive correction. When BW_vram would come only from the hwprobe
+PEAK estimate, or BW_ram is uncorrected implied / an unverified solve,
+ceilings are SKIPPED with an explicit reason rather than guessed. Validation scope: short
 sequences (<=32k) on 35B-class hybrid MoE — k-sweep-verified on Sage
 AND Qwen4 (additive RMS 1.6% / 1.25% vs min 5.4% / 2.4%); fitted
 constants differ per model (BW_ram 28.5 vs 17.5, BW_vram 140 vs 380),
@@ -255,8 +259,10 @@ Run-level, before the plan:
   (max 2 per variant, 4 total; largest ub first because compute buffers
   grow with ub — r20 review fix), runs one warmup completion whose
   prompt fills the largest batch (prefill file text when given, else
-  the bench prompt repeated to >= max(ub) tokens — r22 review fix;
-  a short prompt never triggers CUDA's large-batch working memory),
+  the bench prompt extended to >= max(ub) TOKENS via the server's
+  /tokenize endpoint — r23 review fix; the r22 char-count guess could
+  fall short of max(ub), and a short prompt never triggers CUDA's
+  large-batch working memory),
   measures the VRAM peak over 3 samples (VRAM grows during inference,
   not just at load — r20 review fix), demotes candidates that OOM at
   load, and
