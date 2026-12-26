@@ -35,7 +35,8 @@ anything.
   [--ub "1024 2048 4096"] [--kv "q8_0 q4_0"] [--margin-mb 512] \
   [--spec-grid auto|"off mtp1cpu mtp3cpu mtp3gpu"] \
   [--runs 3] [--rounds 2] [--cooldown 20] [--warmup-runs 1] \
-  [--n-predict 64] [--limit N] [--objective decode|balanced|prefill|load] \
+  [--n-predict 64] [--temperature 1.0] [--top-p 0.95] [--top-k 20] \
+  [--limit N] [--objective decode|balanced|prefill|load] \
   [--nkvo] [--kv-spill] [--no-cpu-tensors] [--cpu-tensor-min-mb 512] \
   [--prefill-file FILE] [--extra-flags "-fa on -b 4096"] \
   [--no-preflight] [--fit-only] [--no-warm] [--out-dir DIR] \
@@ -67,33 +68,41 @@ to the terminal), `logs/` (per-candidate server stderr).
 
 ## Key behaviors
 
-- **Auto VRAM cap** — nvidia-smi `memory.total` minus `--vram-reserve-mb`
-  (default 512 MB); warns when other processes already occupy VRAM.
+- **Auto VRAM cap** — nvidia-smi `memory.free` minus `--vram-reserve-mb`
+  (default 512 MB): VRAM used by other processes is excluded from the cap,
+  not just warned about (total/used/free all recorded in the header).
 - **Pre-flight VRAM check** (default on, `--no-preflight` to skip) — the
   analytic budget folds compute buffers into `--margin-mb`, but they are
-  large and grow with ctx/batch. Before benchmarking, the picker loads the
-  highest-need fitting candidate of each spec variant (max 2 per variant,
-  4 total), demotes candidates that OOM at load, and adjusts the remaining
-  fit decisions by the measured overhead. Adds one server load per variant
-  to a run. At very large ctx the default margin can still be too small —
-  raise `--margin-mb` if visits OOM.
+  large and grow with ctx/batch/ub. Before benchmarking, the picker loads
+  the largest-ub, highest-need fitting candidate of each spec variant
+  (max 2 per variant, 4 total), runs one warmup completion, measures the
+  VRAM peak, demotes candidates that OOM at load, and adjusts the
+  remaining fit decisions by the measured overhead. Adds one server load
+  per variant to a run. At very large ctx the default margin can still be
+  too small — raise `--margin-mb` if visits OOM.
 - **Bandwidth ceiling** — with `--bw-ram`/`--bw-vram` (auto-calibrated by
   default), every candidate gets a predicted decode ceiling; the report
   shows a `vs ceiling` column. ≥90% of ceiling means bandwidth-bound:
-  stop tuning flags. The ceiling is a short-sequence memory-bandwidth
-  bound — at long sequence lengths attention compute adds an unmodeled
-  term (measured: ~17% t/s drop at 60k context on a hybrid MoE), so treat
-  ceilings at long ctx as optimistic. `--prune-by-ceiling` skips visits of
-  candidates far below the best measured t/s.
+  stop tuning flags. The model is additive (t = ram/BW_ram +
+  vram/BW_vram — k-sweep-verified, r21) and the calibration corrects
+  the probe's implied BW_ram to true BW_ram. `--bw-vram` should be the
+  EFFECTIVE VRAM bandwidth (absorbs GPU compute; ~140 GB/s fitted vs
+  ~300 peak on the dev machine). The ceiling is a short-sequence
+  memory-bandwidth bound — at long sequence lengths attention compute
+  adds an unmodeled term (measured: ~17% t/s drop at 60k context on a
+  hybrid MoE), so treat ceilings at long ctx as optimistic.
+  `--prune-by-ceiling` (default off) skips visits of candidates far
+  below the best measured t/s.
 - **Auto `-ot` CPU tensors** (default on) — detects large always-resident
   global tensors (≥ `--cpu-tensor-min-mb`) and emits `-ot <stem>=CPU`
   variants with exact byte math. `token_embd.weight` is always CPU-resident
   in llama.cpp and is never counted against VRAM.
 - **Spec-decode grid** (default `auto`) — `["off", "mtp3cpu"]` when the
-  model has MTP layers and the engine advertises spec support. Note: the
-  MTP draft context's own KV cache is always f16 regardless of
-  `--cache-type-k/v` (engine limitation, no CLI flag) — the placement
-  model accounts for it.
+  model has MTP layers and the engine advertises spec support. The draft
+  context's KV cache type is set explicitly per candidate (`-ctkd/-ctvd`
+  = the candidate's KV type) on engines that support those flags; on
+  engines without them the engine's f16 default is assumed and sized
+  accordingly (the draft default is f16 regardless of `--cache-type-k/v`).
 - **Hybrid models** — KV cache bytes count attention layers only
   (derived from metadata + tensor inventory, probe-verified); recurrent
   (SSM) state is a fixed per-sequence allocation absorbed by the margin.
@@ -118,9 +127,11 @@ to the terminal), `logs/` (per-candidate server stderr).
   `--margin-mb` (pre-flight measures them per spec variant; fit-only is
   analytic and optimistic at long ctx); the decode ceiling ignores
   attention compute at long sequence lengths; RAM capacity itself is not
-  modeled; spec-candidate speedups are measured at temperature 0 and may
-  not carry over to sampled generation (draft acceptance is
-  sampling-dependent).
+  modeled. Benchmark sampling defaults to realistic settings
+  (temp 1.0/top_p 0.95/top_k 20, `--temperature 0` restores the legacy
+  protocol); runs before r20 used temperature 0, which inflated
+  spec-decode speedups (draft acceptance is sampling-dependent — measured
+  on Sage: +43% at temp 0 vs -3% at temp 1.0).
 - Not yet: llmp-derived objectives (deferred). See
   `docs/ARCHITECTURE.md` Phasing.
 
@@ -129,7 +140,7 @@ to the terminal), `logs/` (per-candidate server stderr).
 Absolute t/s numbers are only comparable within the same protocol.
 Generation length, loading strategy, `-fa`, `-b` and sampling settings all
 change absolute numbers and are recorded in the run header
-(`bench.n_predict`, `bench.extra_flags`, …). To reproduce real-world
+(`bench.n_predict`, `bench.extra_flags`, `bench.sampling`, …). To reproduce real-world
 numbers, match your usual flags via `--extra-flags`. **Always benchmark
 the binary you actually run** — a Debug build measured 4× slower than the
 release build on identical flags.

@@ -5,6 +5,43 @@ Build contract, originally written for v0's four parallel coding tasks
 r19. Design spec: `ARCHITECTURE.md` (same folder, see Phasing).
 
 Revision history:
+- r21 (additive ceiling model + calibration correction; review point 5
+  confirmed by k-sweep): `ceiling_tps` is now additive —
+  t = ram/BW_ram + vram/BW_vram, ceiling = 1/t, basis
+  "additive-bandwidth", binding = larger time term (was min over
+  bounds). K-sweep evidence (Sage @32k, k in {30,34,38,41}, two pass
+  orders): min RMS rel err 5.4% vs additive 1.6%; implied_BW rises
+  18.1 -> 21.3 GB/s k=30 -> -cmoe in both orders. `calibrate_bw_ram`
+  gains `bw_vram_gbs` and corrects implied -> true BW_ram via
+  1/BW_ram = 1/implied - (vram/ram)/BW_vram (info records
+  bw_ram_implied_gbs / bw_ram_gbs / bw_correction; guard keeps implied
+  when inapplicable); bw_vram resolution moved before calibration.
+  Report renders basis via `_BASIS_DISPLAY`. `--prune-by-ceiling`
+  stays default off.
+- r20 (external review round 2 — sampling protocol, pre-flight holes,
+  draft KV flags, free-based cap): (1) bench sampling is configurable
+  (`--temperature` default 1.0, `--top-p` 0.95, `--top-k` 20) and
+  applies to ALL candidates in a run; `Server` carries a `sampling`
+  dict into every completion payload; run header records
+  `bench.sampling`. Default changed from temperature 0 — measured on
+  Sage: spec speedup +43% at temp 0 (88.5% draft acceptance) vs -3% at
+  temp 1.0 (~51% acceptance). (2) Pre-flight probes the LARGEST-ub
+  candidate of each spec variant (sort key `(-ub, -need)`; compute
+  buffers grow with ub) and measures VRAM after one warmup completion
+  as the peak of 3 samples (CUDA working memory grows during
+  inference). (3) Engines with `-ctkd/-ctvd`
+  (`_engine_supports_draft_cache_type`) get the draft KV type set
+  explicitly per candidate — `enumerate_candidates` gains
+  `draft_cache_type_flags`; draft cache sized at the candidate's KV
+  type and `-ctkd/-ctvd` emitted; without the flags the f16 default
+  (r19) is assumed. Header records `engine.draft_cache_type_flags`;
+  candidates record `draft_kv_type`. (4) Auto VRAM cap is based on
+  nvidia-smi `memory.free` minus reserve (was `memory.total`);
+  `_detect_vram_mb` returns `(total, used, free)`; header records
+  `vram_free_mb`; report renders the free-based cap. (5)
+  `attention_layers` documents that the `full_attention_interval` rule
+  is qwen35moe-derived and safe only via the tensor cross-check;
+  stale "-ngl 99" strings in `calibrate_bw_ram` fixed.
 - r19 (draft KV always f16 + per-variant pre-flight; found live during
   external-review point-6 testing): the MTP draft context's KV cache type
   is ALWAYS f16 regardless of --cache-type-k/v —

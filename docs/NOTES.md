@@ -354,3 +354,85 @@ Sage k=32 @32k q8_0, off vs mtp3cpu, n_predict 256:
   limits. Changing the bench sampling protocol (e.g. a
   `--temperature` flag) is an open decision — it would break
   comparability with all historical runs.
+
+## External review round 2 (r20–r21) — validation log
+
+The reviewer pushed back on four points; all claims were verified
+against code and engine source before changing anything.
+
+### r20 fixes (review points 6, 3, 4, 7)
+
+- **Point 6 (sampling)**: confirmed and fixed in code — bench sampling
+  is now `--temperature` (default 1.0) / `--top-p` (0.95) / `--top-k`
+  (20), applied to ALL candidates in a run (one protocol keeps
+  off-vs-spec comparisons valid), recorded in `bench.sampling`.
+- **Point 3a (pre-flight ub)**: confirmed — the need-only sort probed
+  the smallest ub on ties. Now probes the largest-ub candidate per
+  variant (sort key `(-ub, -need)`); the largest-ub overhead applied
+  to all is conservative in the safe direction.
+- **Point 3b (pre-flight timing)**: confirmed — VRAM was read 1 s
+  after /health. Now measured after one warmup completion, peak of 3
+  samples (CUDA working memory grows during inference).
+- **Point 4a (draft KV flags)**: confirmed live — the user's 1.1.1-dev
+  engine DOES support `-ctkd/-ctvd` (common/arg.cpp:4173-4182 maps them
+  to `params.speculative.draft.cache_type_k/v`). The tool now detects
+  them (`_engine_supports_draft_cache_type`) and sets the draft KV
+  type explicitly per candidate (sized at the candidate's KV type);
+  engines without the flags keep the r19 f16 assumption. Live smoke:
+  spec candidates emit `-ctkd q8_0 -ctvd q8_0`.
+- **Point 7 (free-based cap)**: implemented — auto cap = nvidia-smi
+  `memory.free` − reserve (live: 7309 MB from free 7821, vs the old
+  7680 from total 8192; free also excludes ~350 MB driver-reserved).
+- Smaller: `attention_layers` documents the qwen35moe-specific
+  interval rule + cross-check safety; stale "-ngl 99" strings fixed.
+
+### Point 5 re-test — the k-sweep (reviewer's requested experiment)
+
+Sage @32k q8_0, short prompt, temp 0, b=2048 ub=2048 fa on, k in
+{30, 34, 38, 41(-cmoe)}, 5 runs each, TWO passes in opposite orders
+to separate config effects from page-cache warming:
+
+| k | pass 1 (asc) t/s | pass 2 (desc) t/s | ram MiB | vram MiB | implied_BW p1/p2 |
+|---|---|---|---|---|---|
+| 30 | 40.09 | 39.85 | 432 | 1265 | 18.15 / 18.04 |
+| 34 | 37.22 | 35.82 | 488 | 1209 | 19.04 / 18.32 |
+| 38 | 33.82 | 35.08 | 550 | 1147 | 19.51 / 20.24 |
+| 41 | 33.63 | 34.29 | 597 | 1100 | 21.05 / 21.46 |
+
+- implied_BW = ram × tps rises ~16% from k=30 to -cmoe **in both pass
+  orders** — k=30 measured 18.15 running first (cold cache) and 18.04
+  running last (fully warm). Order/page-cache effect ≈ 0.6%; the
+  k-dependence is a real config effect. The reviewer's claim is
+  confirmed: min() is too optimistic at low ncmoe.
+- Least-squares fit (2 free params each) on the 8 points: **min model
+  RMS rel err 5.4%** (best at BW_ram=20, BW_vram=50 — grid edge,
+  residuals alternating ±6%) vs **additive 1.6%** (BW_ram=28.5,
+  BW_vram=140, residuals within ±2.5%). Additive + fixed overhead:
+  1.5% (not worth the extra parameter).
+- The fit also confirms the calibration half of the review: true
+  BW_ram ≈ 28.5 GB/s vs probe-implied ≈ 20.7 — the probe divides RAM
+  bytes by total token time, which includes the VRAM-side term.
+
+### r21 — additive ceiling + calibration correction, live-validated
+
+- `ceiling_tps` is now additive: t = ram/BW_ram + vram/BW_vram.
+- `calibrate_bw_ram` corrects implied → true BW_ram via
+  1/BW_ram = 1/implied − (vram/ram)/BW_vram (guard keeps implied when
+  inapplicable; both values recorded in the header).
+- Live run (Sage @32k, --bw-vram 150, auto-calibration, temp 0,
+  k=31..36 visited): "calibrated BW_ram = 29.6 GB/s (probe 34.66 t/s,
+  implied 21.69 GB/s, additive)" — the correction lands within 4% of
+  the k-sweep fit (28.5). Report vs-ceiling annotations: **95–97%
+  across the whole k range** (the min model produced alternating
+  ±6% errors); k=34 measured 36.99 t/s live vs 36.52 in the k-sweep.
+- `--prune-by-ceiling` stays default OFF pending wider validation
+  (the reviewer's caution); the additive model makes pruning safer
+  but one machine's k-sweep is not enough to turn it on.
+- Known remaining gap (unchanged): at long sequence lengths attention
+  COMPUTE adds an unmodeled term (the r19 short-vs-long-prompt
+  experiment: −16.5% at 60k context) — the additive memory model does
+  not capture it; ceilings at long ctx remain optimistic.
+- Future refinement (not implemented): two-probe calibration (the
+  reviewer's original suggestion) would measure BW_vram directly
+  instead of relying on the --bw-vram setting; ill-conditioned when
+  the fitting k-range is narrow (long ctx), so it needs care.

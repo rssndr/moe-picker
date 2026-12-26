@@ -1,6 +1,6 @@
 # MoE flag picker — architecture
 
-Design spec, kept in sync with the implementation (currently through r19;
+Design spec, kept in sync with the implementation (currently through r20;
 per-revision contract log in `SPEC.md`, same folder). Companion to
 `NOTES.md` (same folder) for the why and the validation log.
 
@@ -127,11 +127,13 @@ Grid extensions added after v0:
 
 - **Spec variants (r9, v2):** `--spec-grid` crosses the frontier with
   spec-decode variants (`off`, `mtp1cpu`, `mtp3cpu`, `mtp3gpu`); the
-  draft's own KV cache is added to the VRAM budget **at f16 always**
-  (r19: the draft context's cache type defaults to F16 in the engine and
-  no CLI flag overrides it — live-verified; sizing it at the candidate's
-  KV type underestimated it ~1.9–3.6x and marked OOM-at-load candidates
-  as fitting). Default `auto` (r15):
+  draft's own KV cache is added to the VRAM budget. Draft cache type
+  (r19/r20): the engine default is F16 regardless of `--cache-type-k/v`
+  (live-verified: sizing at the candidate's type underestimated the
+  draft cache ~1.9–3.6x and marked OOM-at-load candidates as fitting);
+  engines WITH `-ctkd/-ctvd` get the draft type set explicitly to the
+  candidate's KV type (flags emitted, cache sized accordingly); engines
+  without them keep the f16 assumption. Default `auto` (r15):
   `["off", "mtp3cpu"]` when the model has MTP AND the engine's `--help`
   advertises spec support (probed, fail-soft). **Measurement caveat
   (r19, measured):** spec speedups are bench-protocol numbers
@@ -166,17 +168,28 @@ For each feasible candidate, predict the decode ceiling:
   (capacity → more CPU experts → back to case 1).
 - Mixed placements interpolate.
 
-**Known limit (r19, measured):** the ceiling is a short-sequence
-memory-bandwidth bound. At long sequence lengths decode slows beyond the
-model's prediction — measured on Sage k=38 @262k: 33.85 t/s short prompt
-vs 28.25 t/s at 60k context (ratio 0.834) while the min-model predicts
-no change. The additive-memory alternative (t = ram/BW_ram +
-vram/BW_vram) predicts only a 6% drop; fitting the measured drop with
-memory terms alone implies an implausible BW_vram ≈ 74 GB/s — the
+**Model (r21, k-sweep-verified):** additive — each decode token reads
+BOTH sides' active bytes, so the times add: t = ram/BW_ram +
+vram/BW_vram, ceiling = 1/t. The previous min(BW/bytes) model ignored
+the non-binding side and measured too optimistic at low ncmoe (external
+review point 5; k-sweep on Sage @32k, k in {30,34,38,41}, two pass
+orders: min RMS rel err 5.4% vs additive 1.6%; implied_BW = ram × tps
+rises 18.1 -> 21.3 GB/s from k=30 to -cmoe in both orders, so it is a
+config effect, not page-cache warming). BW_vram is an EFFECTIVE
+bandwidth (absorbs GPU-side compute; fitted ~140 GB/s vs ~300 peak) —
+pass `--bw-vram` explicitly for accurate low-ncmoe ceilings. The
+calibration probe's implied BW_ram is corrected to true BW_ram via
+1/BW_ram = 1/implied − (vram/ram)/BW_vram (live: implied 21.7 ->
+corrected 29.6 GB/s, within 4% of the k-sweep fit 28.5).
+
+**Known limit (r19, measured, unchanged by r21):** the ceiling is a
+short-sequence memory-bandwidth bound. At long sequence lengths decode
+slows beyond the model's prediction — measured on Sage k=38 @262k:
+33.85 t/s short prompt vs 28.25 t/s at 60k context (ratio 0.834). The
 dominant missing term is attention **compute** over the cache, which
-scales with seq_len. The min model is kept (accurate in its validated
-short-seq RAM-dominant regime, measured 103% of ceiling); treat ceilings
-at long ctx as optimistic.
+scales with seq_len (fitting the drop with memory terms alone implies
+an implausible BW_vram ≈ 74 GB/s). Treat ceilings at long ctx as
+optimistic.
 
 **Calibration** (`--calibrate-bandwidth`, v1): prefer a *weight-streaming*
 calibration — time a full pass over the model's weights (e.g. a
@@ -218,18 +231,31 @@ Uses:
 Run-level, before the plan:
 
 - **Pre-flight VRAM check** (r18, default on, `--no-preflight` to skip;
-  per spec variant since r19): the analytic budget folds compute buffers
-  into `--margin-mb`, but they are large (1.7–3.5 GB measured at
-  b=2048–4096) and grow with ctx/batch — a flat margin marks configs as
-  fitting that OOM at load (live repro: Sage k=29 @32k loaded at 7784 MB
-  vs a 7680 MB cap). The picker loads the highest-need fitting candidate
-  of each spec variant (max 2 per variant, 4 total), demotes candidates
-  that OOM at load, and adjusts the remaining fit decisions by the
-  measured overhead. The draft context's own compute buffer (~1846 MiB
-  at 262k) is why the measurement is per variant. When all probes fail,
-  un-probed candidates keep analytic fits with an explicit warning
-  (raise `--margin-mb`); the bench records any OOM honestly per
-  candidate. Fit-only runs are analytic only and optimistic at long ctx.
+  per spec variant since r19, largest-ub + post-warmup since r20): the
+  analytic budget folds compute buffers into `--margin-mb`, but they are
+  large (1.7–3.5 GB measured at b=2048–4096) and grow with ctx/batch/ub
+  — a flat margin marks configs as fitting that OOM at load (live repro:
+  Sage k=29 @32k loaded at 7784 MB vs a 7680 MB cap). The picker loads
+  the largest-ub, highest-need fitting candidate of each spec variant
+  (max 2 per variant, 4 total; largest ub first because compute buffers
+  grow with ub — r20 review fix), runs one warmup completion, measures
+  the VRAM peak over 3 samples (VRAM grows during inference, not just at
+  load — r20 review fix), demotes candidates that OOM at load, and
+  adjusts the remaining fit decisions by the measured overhead. The
+  draft context's own compute buffer (~1846 MiB at 262k) is why the
+  measurement is per variant. When all probes fail, un-probed candidates
+  keep analytic fits with an explicit warning (raise `--margin-mb`); the
+  bench records any OOM honestly per candidate. Fit-only runs are
+  analytic only and optimistic at long ctx.
+
+- **Sampling protocol** (r20, review point 6): one protocol for all
+  candidates in a run — `--temperature` (default 1.0), `--top-p`
+  (0.95), `--top-k` (20), recorded in `bench.sampling`. The default
+  changed from temperature 0 because draft acceptance is
+  sampling-dependent: measured on Sage, the mtp3cpu speedup was +43% at
+  temp 0 (88.5% acceptance) but -3% at temp 1.0/top_p 0.95/top_k 20
+  (~51% acceptance). `--temperature 0` restores the legacy protocol;
+  runs before r20 used it.
 
 Per candidate:
 
