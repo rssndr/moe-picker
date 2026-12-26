@@ -11,15 +11,16 @@ module interfaces: `V0-BUILD.md`.
   [--engine-bin ~/llama.cpp/build/bin] \
   [--ub "1024 2048 4096"] [--kv "q8_0 q4_0"] \
   [--runs 3] [--cooldown 20] [--rounds 2] [--nkvo] [--kv-spill] \
-  [--warmup-runs 1] [--cpu-tensors] [--cpu-tensor-min-mb 512] \
+  [--warmup-runs 1] [--no-cpu-tensors] [--cpu-tensor-min-mb 512] \
   [--n-predict 256] [--extra-flags "-fa on -b 4096"] \
   [--objective decode|balanced|prefill|load] \
   [--prefill-file ~/projects/bench/engine-comparison/prefill.txt] \
   [--vram-cap 7750] [--vram-reserve-mb 512] \
   [--limit N] [--fit-only] [--no-warm] [--out-dir DIR] [--margin-mb 512] \
   [--bw-ram 18] [--bw-vram 300] [--ceiling-seq-len 128] \
-  [--calibrate-bandwidth] [--prune-by-ceiling] [--prune-margin 0.15] \
-  [--spec-grid "off mtp1cpu mtp3cpu mtp3gpu"]
+  [--calibrate-bandwidth|--no-calibrate-bandwidth] \
+  [--prune-by-ceiling] [--prune-margin 0.15] \
+  [--spec-grid auto|"off mtp1cpu mtp3cpu mtp3gpu"]
 ```
 
 Outputs (in `--out-dir`, default `run-<timestamp>`): `results.jsonl`
@@ -56,25 +57,32 @@ bandwidth-bound ("stop tuning flags; levers: smaller quant, more VRAM,
 lower ncmoe"). Validated on this machine: implied BW_eff is 17.7–19.0 GB/s
 across the k-curve, so `--bw-ram 18` is a good default here.
 `--calibrate-bandwidth` measures it actively (one extra server load,
-experts on CPU; live value 20.1 GB/s). Opt-in `--prune-by-ceiling` skips
+experts on CPU; live value 20.1 GB/s) — since r15 this probe also runs
+**automatically** when benchmarking with no known bandwidth source
+(`--no-calibrate-bandwidth` disables; explicit `--bw-ram` wins over
+auto, `--calibrate-bandwidth` forces over everything). A failed probe
+degrades gracefully: the run continues without ceiling data. Opt-in `--prune-by-ceiling` skips
 remaining visits of already-measured candidates whose ceiling is more than
 `--prune-margin` (default 15%) below the best measured t/s — candidates
 without ceiling data are never pruned. v1 complete: ceiling model
 validated against the live k-curve and cross-checked against llama-bench
 (server telemetry within ~6% — see NOTES.md validation log).
 
-**Auto -ot variants (v2.3):** `--cpu-tensors` detects large
+**Auto -ot variants (v2.3, default ON since r15):** detects large
 always-resident global tensors (>= `--cpu-tensor-min-mb`, default 512 MB)
 and emits `-ot <stem>=CPU` variants with exact byte math — e.g. Qwen4's
 10.73 GiB `per_layer_token_embd`, which no -ngl/-ncmoe flag moves
-(0/126 -> 9/84 fitting candidates live). Per-token embedding row reads
-from RAM are negligible next to expert streaming; RAM capacity itself is
-not modeled. Combinations of multiple stems are not enumerated.
+(0/126 -> 9/84 fitting candidates live; 48/504 with all auto-defaults).
+`--no-cpu-tensors` disables. Per-token embedding row reads from RAM are
+negligible next to expert streaming; RAM capacity itself is not modeled.
+Combinations of multiple stems are not enumerated.
 
-**Spec decode (v2 part 1):** `--spec-grid "off mtp3cpu"` adds MTP
-draft variants to the candidate grid (requires a model with
-`next_predict_count > 0`; the draft's own KV cache is added to the VRAM
-budget). Live on Sage-A1.5: **off 36.7 t/s → mtp3cpu 48.3 t/s (+32%)**
+**Spec decode (v2 part 1, auto since r15):** `--spec-grid` defaults to
+`auto` — `["off", "mtp3cpu"]` when the model has MTP
+(`next_predict_count > 0`) AND the engine's `--help` advertises spec
+support (probed, so incapable engines fall back to `["off"]` without
+wasting visits); explicit grids override. The draft's own KV cache is
+added to the VRAM budget. Live on Sage-A1.5: **off 36.7 t/s → mtp3cpu 48.3 t/s (+32%)**
 at k=32 — spec candidates carry no ceiling annotation (a predictive
 spec ceiling would require guessing cost ratios; the report instead
 shows measured draft acceptance and realized speedups vs the same-config

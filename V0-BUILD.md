@@ -90,6 +90,20 @@ Revision history:
   decode t/s × active RAM bytes = effective BW; recorded in
   `bench.calibration`, overrides `--bw-ram`. Live-validated: 20.1 GB/s,
   consistent with the 17.7–19.0 GB/s curve-implied range.
+- r15 (auto defaults): `--cpu-tensors` default ON (BooleanOptionalAction;
+  --no-cpu-tensors disables); `--spec-grid` default "auto" — ["off",
+  "mtp3cpu"] when the model has MTP AND `llama-server --help` advertises
+  --spec-type/draft-mtp (new _engine_supports_spec probe, fail-soft),
+  else ["off"]; header gains spec_grid_source. `--calibrate-bandwidth`
+  tri-state (True=force / False=off / None=auto): auto probes when
+  benchmarking with no known bw source (explicit --bw-ram wins; forced
+  probe overrides it); probe failure degrades gracefully (run continues
+  without ceiling data). bw_ram_source gains "auto-calibration".
+  --kv-spill deliberately stays opt-in: auto-KV-offload cannot be
+  probed via --help, so auto-on would guess engine capability and waste
+  OOM visits. Live-validated: bare command on Qwen4 -> 48/504 fit with
+  auto cap + auto spec-grid (engine probe passed on 1.1.1-dev) + auto
+  cpu-tensors; auto-calibration fired on a Tiel bench (15.2 GB/s).
 - r14 (auto VRAM cap): `--vram-cap` is no longer required; omitted, the
   cli auto-detects nvidia-smi `memory.total` (GPU 0) minus
   `--vram-reserve-mb` (default 512 MB). Explicit flag wins; detection

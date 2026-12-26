@@ -34,6 +34,23 @@ def _resolve_engine_bin(engine_bin: str) -> str:
     return engine_bin
 
 
+def _engine_supports_spec(engine_bin: str) -> bool:
+    """Probe `llama-server --help` for spec-decode flags (--spec-type with
+    draft-mtp). Fail-soft: any error -> False (conservative; the auto
+    spec-grid then falls back to ["off"]). Used to auto-enable spec
+    variants only on engines that actually accept the flags.
+    """
+    try:
+        res = subprocess.run([engine_bin, "--help"], capture_output=True,
+                             text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if res.returncode != 0:
+        return False
+    out = res.stdout + res.stderr
+    return "--spec-type" in out and "draft-mtp" in out
+
+
 def _engine_version(engine_bin: str):
     """`llama-server --version` output (first line), else None.
 
@@ -166,10 +183,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="llama-server binary or the dir containing it")
     p.add_argument("--ub", default="1024 2048 4096", help="space-separated ub grid")
     p.add_argument("--kv", default="q8_0", help="space-separated KV type grid")
-    p.add_argument("--spec-grid", default="off", metavar="VARIANTS",
+    p.add_argument("--spec-grid", default="auto", metavar="VARIANTS",
                    help="space-separated spec-decode variants (v2): "
-                        "off mtp1cpu mtp3cpu mtp3gpu — requires an MTP model "
-                        "(next_predict_count > 0); default: off")
+                        "off mtp1cpu mtp3cpu mtp3gpu. Default 'auto': "
+                        "['off', 'mtp3cpu'] when the model has MTP "
+                        "(next_predict_count > 0) AND the engine --help "
+                        "advertises spec support; ['off'] otherwise")
     p.add_argument("--runs", type=int, default=3, help="measured runs per battery visit")
     p.add_argument("--warmup-runs", type=int, default=1, metavar="N",
                    help="full-length warmup requests per battery visit before "
@@ -183,11 +202,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "load with KV in RAM on engines with auto-KV-offload "
                         "(verified on distro 10015); off by default because "
                         "engines without it OOM at load")
-    p.add_argument("--cpu-tensors", action="store_true",
+    p.add_argument("--cpu-tensors", action=argparse.BooleanOptionalAction,
+                   default=True,
                    help="auto-detect large always-resident global tensors "
                         "(>= --cpu-tensor-min-mb) and emit '-ot <stem>=CPU' "
                         "variants with their exact bytes subtracted from the "
-                        "resident base (e.g. Qwen4's per_layer_token_embd)")
+                        "resident base (e.g. Qwen4's per_layer_token_embd); "
+                        "default: on (--no-cpu-tensors to disable)")
     p.add_argument("--cpu-tensor-min-mb", type=int, default=512, metavar="MB",
                    help="minimum stem size for --cpu-tensors detection "
                         "(default: 512 MB)")
@@ -223,9 +244,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ceiling-seq-len", type=int, default=None,
                    help="sequence length proxy for the KV-read ceiling cost "
                         "(default: --n-predict)")
-    p.add_argument("--calibrate-bandwidth", action="store_true",
-                   help="measure effective RAM bandwidth with an all-CPU decode probe "
-                        "before benchmarking (one extra server load); overrides --bw-ram")
+    p.add_argument("--calibrate-bandwidth",
+                   action=argparse.BooleanOptionalAction, default=None,
+                   help="RAM bandwidth probe (one extra server load). "
+                        "Default auto: runs when benchmarking and no "
+                        "bandwidth source is known (no --bw-ram, hwprobe "
+                        "reports none); --calibrate-bandwidth forces it "
+                        "(overrides --bw-ram), --no-calibrate-bandwidth "
+                        "disables it")
     p.add_argument("--prune-by-ceiling", action="store_true",
                    help="adaptive pruning: skip remaining visits of already-measured "
                         "candidates whose predicted ceiling is more than --prune-margin "
@@ -288,6 +314,8 @@ def main(argv=None) -> int:
               f"(total {vram_total_mb} - reserve {args.vram_reserve_mb})",
               file=sys.stderr)
 
+    engine_bin = _resolve_engine_bin(args.engine_bin)
+
     out_dir = args.out_dir or f"run-{time.strftime('%Y%m%d-%H%M%S')}"
     logs_dir = os.path.join(out_dir, "logs")
     os.makedirs(logs_dir, exist_ok=True)
@@ -301,7 +329,20 @@ def main(argv=None) -> int:
 
     ub_grid = [int(x) for x in args.ub.split()]
     kv_grid = args.kv.split()
-    spec_grid = args.spec_grid.split()
+    spec_grid_source = "explicit"
+    if args.spec_grid == "auto":
+        spec_grid_source = "auto"
+        if model.get("next_predict_count") and _engine_supports_spec(engine_bin):
+            spec_grid = ["off", "mtp3cpu"]
+            print("moe-pick: auto spec-grid [off, mtp3cpu] "
+                  "(MTP model + engine spec support)", file=sys.stderr)
+        else:
+            spec_grid = ["off"]
+            why = ("model has no MTP draft" if not model.get("next_predict_count")
+                   else "engine --help shows no spec support")
+            print(f"moe-pick: auto spec-grid [off] ({why})", file=sys.stderr)
+    else:
+        spec_grid = args.spec_grid.split()
     try:
         candidates = enumerate_candidates(
             model, vram_cap_mb=vram_cap, ctx=args.ctx,
@@ -326,28 +367,40 @@ def main(argv=None) -> int:
         warm_s = warm_page_cache(model["shards"])
         print(f"moe-pick: page cache warm in {warm_s:.1f}s", file=sys.stderr)
 
-    engine_bin = _resolve_engine_bin(args.engine_bin)
     machine = _machine_snapshot(args.hwprobe_bin) or {}
 
-    # RAM bandwidth source: calibration probe > explicit flag > none.
+    # RAM bandwidth source: forced probe > explicit flag > auto probe > none.
+    # --calibrate-bandwidth is tri-state: True=force, False=off, None=auto
+    # (probe only when benchmarking and no bandwidth source is known).
     bw_ram = args.bw_ram
     bw_ram_source = "flag" if bw_ram is not None else None
     calibration = None
-    if args.calibrate_bandwidth:
+    calibrate = args.calibrate_bandwidth
+    should_calibrate = (calibrate is True) or (calibrate is None and bw_ram is None)
+    if should_calibrate:
         if args.fit_only or not any(c["fits"] for c in candidates):
-            print("moe-pick: --calibrate-bandwidth skipped (fit-only or nothing fits)",
+            print("moe-pick: bandwidth calibration skipped (fit-only or nothing fits)",
                   file=sys.stderr)
         else:
-            print("moe-pick: calibrating RAM bandwidth (all-CPU probe)...",
+            print("moe-pick: calibrating RAM bandwidth (experts-on-CPU probe)...",
                   file=sys.stderr)
-            bw_ram, calibration = calibrate_bw_ram(
-                engine_bin, model, args.port,
-                ["-c", str(args.ctx), "-np", "1"] + extra_flags,
-                kv_grid[0], n_predict,
-                os.path.join(logs_dir, "calibration.log"))
-            bw_ram_source = "calibration"
-            print(f"moe-pick: calibrated BW_ram = {bw_ram:.1f} GB/s "
-                  f"(probe {calibration['decode_tps']} t/s)", file=sys.stderr)
+            try:
+                bw_ram, calibration = calibrate_bw_ram(
+                    engine_bin, model, args.port,
+                    ["-c", str(args.ctx), "-np", "1"] + extra_flags,
+                    kv_grid[0], n_predict,
+                    os.path.join(logs_dir, "calibration.log"))
+            except BenchError as e:
+                # A failed probe must not kill the run: continue without
+                # ceiling data (same degrade-don't-guess philosophy as the
+                # clock sampler).
+                print(f"moe-pick: bandwidth calibration failed: {e} "
+                      "(continuing without ceiling data)", file=sys.stderr)
+            else:
+                bw_ram_source = ("calibration" if calibrate is True
+                                 else "auto-calibration")
+                print(f"moe-pick: calibrated BW_ram = {bw_ram:.1f} GB/s "
+                      f"(probe {calibration['decode_tps']} t/s)", file=sys.stderr)
 
     # Ceiling prediction (v1): needs a bandwidth source. VRAM defaults to the
     # hwprobe primary-GPU estimate when available; RAM comes from the
@@ -384,6 +437,7 @@ def main(argv=None) -> int:
         "cpu_tensor_min_mb": args.cpu_tensor_min_mb, "port": args.port,
         "runs": args.runs, "cooldown_s": args.cooldown,
         "ub_grid": ub_grid, "kv_grid": kv_grid, "spec_grid": spec_grid,
+        "spec_grid_source": spec_grid_source,
         "margin_mb": args.margin_mb, "limit": args.limit,
         "rounds": args.rounds, "order": args.order,
         "bench": {"n_predict": n_predict, "extra_flags": extra_flags,

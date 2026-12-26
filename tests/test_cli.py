@@ -108,7 +108,8 @@ class TestCliFitOnly(unittest.TestCase):
                 "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
                 "--out-dir", tmp.name, "--limit", "1", "--rounds", "1",
                 "--runs", "1", "--cooldown", "0", "--n-predict", "256",
-                "--extra-flags", "-fa on -b 4096", "--margin-mb", "256"]
+                "--extra-flags", "-fa on -b 4096", "--margin-mb", "256",
+                "--no-calibrate-bandwidth"]
         record = {"kind": "measure", "candidate_id": 1, "order": None,
                   "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
                   "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
@@ -145,7 +146,8 @@ class TestCliFitOnly(unittest.TestCase):
         argv = ["--model", "/fake/model.gguf", "--vram-cap", "100000",
                 "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
                 "--out-dir", tmp.name, "--limit", "1", "--rounds", "1",
-                "--runs", "1", "--cooldown", "0", "--no-warm"]
+                "--runs", "1", "--cooldown", "0", "--no-warm",
+                "--no-calibrate-bandwidth"]
         record = {"kind": "measure", "candidate_id": 1, "order": None,
                   "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
                   "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
@@ -361,7 +363,7 @@ class TestCliFitOnly(unittest.TestCase):
                 "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
                 "--out-dir", tmp.name, "--limit", "1", "--rounds", "1",
                 "--runs", "1", "--cooldown", "0", "--no-warm",
-                "--warmup-runs", "3"]
+                "--no-calibrate-bandwidth", "--warmup-runs", "3"]
         record = {"kind": "measure", "candidate_id": 1, "order": None,
                   "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
                   "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
@@ -556,6 +558,166 @@ class TestCliFitOnly(unittest.TestCase):
             with self.assertRaises(BenchError) as ctx:
                 cli._detect_vram_total_mb()
             self.assertIn("--vram-cap explicitly", str(ctx.exception))
+
+
+    def _run_auto(self, extra_args, model=None, spec_support=True,
+                  calibrate_return=(18.0, {"decode_tps": 30.0})):
+        """Run main with auto-defaults; mocks engine spec probe + calibration."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["--model", "/fake/model.gguf", "--ctx", "4096",
+                "--ub", "1024", "--kv", "q8_0", "--fit-only",
+                "--out-dir", tmp.name] + extra_args
+        with mock.patch.object(cli, "load_model",
+                               return_value=model or _synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "_detect_vram_total_mb", return_value=8192), \
+             mock.patch.object(cli, "_engine_supports_spec",
+                               return_value=spec_support) as mock_spec, \
+             mock.patch.object(cli, "calibrate_bw_ram",
+                               return_value=calibrate_return) as mock_cal:
+            rc = cli.main(argv)
+        return rc, tmp.name, mock_spec, mock_cal
+
+    def test_cpu_tensors_default_on(self):
+        rc, out_dir, _, _ = self._run_auto([])
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertTrue(header["cpu_tensors"])
+
+    def test_no_cpu_tensors_disables(self):
+        rc, out_dir, _, _ = self._run_auto(["--no-cpu-tensors"])
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertFalse(header["cpu_tensors"])
+
+    def test_spec_grid_auto_mtp_model_with_engine_support(self):
+        rc, out_dir, mock_spec, _ = self._run_auto(
+            [], model=_synthetic_model(next_predict_count=1), spec_support=True)
+        self.assertEqual(rc, 0)
+        mock_spec.assert_called_once()
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["spec_grid"], ["off", "mtp3cpu"])
+        self.assertEqual(header["spec_grid_source"], "auto")
+
+    def test_spec_grid_auto_engine_without_support(self):
+        rc, out_dir, mock_spec, _ = self._run_auto(
+            [], model=_synthetic_model(next_predict_count=1), spec_support=False)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["spec_grid"], ["off"])
+
+    def test_spec_grid_auto_non_mtp_skips_probe(self):
+        rc, out_dir, mock_spec, _ = self._run_auto(
+            [], model=_synthetic_model(next_predict_count=0))
+        self.assertEqual(rc, 0)
+        mock_spec.assert_not_called()
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["spec_grid"], ["off"])
+
+    def test_spec_grid_explicit_overrides_auto(self):
+        rc, out_dir, mock_spec, _ = self._run_auto(
+            ["--spec-grid", "mtp1cpu"],
+            model=_synthetic_model(next_predict_count=1))
+        self.assertEqual(rc, 0)
+        mock_spec.assert_not_called()
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["spec_grid"], ["mtp1cpu"])
+        self.assertEqual(header["spec_grid_source"], "explicit")
+
+    def test_engine_supports_spec_probe(self):
+        with mock.patch.object(cli.subprocess, "run") as mock_run:
+            mock_run.return_value = mock.Mock(
+                returncode=0, stdout="--spec-type none,draft-mtp\n", stderr="")
+            self.assertTrue(cli._engine_supports_spec("/fake/llama-server"))
+            mock_run.return_value = mock.Mock(returncode=0, stdout="--help\n", stderr="")
+            self.assertFalse(cli._engine_supports_spec("/fake/llama-server"))
+            mock_run.side_effect = OSError("no such file")
+            self.assertFalse(cli._engine_supports_spec("/fake/llama-server"))
+
+
+    def _run_bench_auto(self, extra_args, calibrate_side_effect=None):
+        """Bench-path run with auto-defaults; returns (rc, out_dir, mock_cal)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["--model", "/fake/model.gguf", "--ctx", "4096",
+                "--ub", "1024", "--kv", "q8_0", "--limit", "1",
+                "--rounds", "1", "--runs", "1", "--cooldown", "0",
+                "--no-warm", "--out-dir", tmp.name] + extra_args
+        record = {"kind": "measure", "candidate_id": 1, "order": None,
+                  "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
+                  "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
+                  "clock_avg_mhz": 1000.0, "throttle": False, "error": None}
+        cal_mock = mock.Mock()
+        if calibrate_side_effect is not None:
+            cal_mock.side_effect = calibrate_side_effect
+        else:
+            cal_mock.return_value = (18.0, {"decode_tps": 30.0})
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "_detect_vram_total_mb", return_value=8192), \
+             mock.patch.object(cli, "_engine_supports_spec", return_value=False), \
+             mock.patch.object(cli, "Server"), \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "run_candidate", return_value=[dict(record)]), \
+             mock.patch.object(cli, "calibrate_bw_ram", cal_mock):
+            rc = cli.main(argv)
+        return rc, tmp.name, cal_mock
+
+    def test_auto_calibration_runs_when_bw_unknown(self):
+        rc, out_dir, mock_cal = self._run_bench_auto([])
+        self.assertEqual(rc, 0)
+        mock_cal.assert_called_once()
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["bench"]["bw_ram_source"], "auto-calibration")
+        self.assertEqual(header["bench"]["bw_ram_gbs"], 18.0)
+
+    def test_explicit_bw_ram_skips_auto_calibration(self):
+        rc, out_dir, mock_cal = self._run_bench_auto(["--bw-ram", "20"])
+        self.assertEqual(rc, 0)
+        mock_cal.assert_not_called()
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["bench"]["bw_ram_source"], "flag")
+        self.assertEqual(header["bench"]["bw_ram_gbs"], 20.0)
+
+    def test_no_calibrate_bandwidth_disables_auto(self):
+        rc, out_dir, mock_cal = self._run_bench_auto(["--no-calibrate-bandwidth"])
+        self.assertEqual(rc, 0)
+        mock_cal.assert_not_called()
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertIsNone(header["bench"]["bw_ram_gbs"])
+
+    def test_forced_calibration_overrides_explicit_bw(self):
+        rc, out_dir, mock_cal = self._run_bench_auto(
+            ["--bw-ram", "20", "--calibrate-bandwidth"])
+        self.assertEqual(rc, 0)
+        mock_cal.assert_called_once()
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["bench"]["bw_ram_source"], "calibration")
+
+    def test_calibration_failure_degrades_gracefully(self):
+        from moe_pick.bench import BenchError
+        rc, out_dir, mock_cal = self._run_bench_auto(
+            [], calibrate_side_effect=BenchError("probe OOM"))
+        self.assertEqual(rc, 0)  # run continues without ceiling data
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertIsNone(header["bench"]["bw_ram_gbs"])
 
 if __name__ == "__main__":
     unittest.main()

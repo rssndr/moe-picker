@@ -152,6 +152,14 @@ guess.
   resident + margin <= cap, marked kv_location="ram-spill" with a ⚠
   report label; live-validated (Tiel k=39 at 262k: 33.6 t/s, VRAM peak
   7364 MB = resident + compute, KV in RAM — results/spill-demo/).
+- **Auto defaults (r15):** --cpu-tensors on by default; --spec-grid auto
+  (MTP metadata + engine --help probe, fail-soft); bandwidth calibration
+  auto when no source is known (tri-state flag, graceful failure).
+  --kv-spill deliberately remains opt-in: auto-KV-offload is behavior,
+  not a flag, so it cannot be probed via --help — auto-on would guess
+  engine capability and spend visits on OOMing loads. Bare command on
+  Qwen4 now finds 48/504 fitting candidates (was 0/126 before
+  --cpu-tensors existed).
 - **Auto VRAM cap (r14) + the nvidia-smi/CUDA discrepancy:** omitting
   --vram-cap now auto-detects nvidia-smi memory.total minus
   --vram-reserve-mb (default 512). Measured on this machine: nvidia-smi
