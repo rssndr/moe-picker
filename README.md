@@ -7,8 +7,8 @@ module interfaces: `V0-BUILD.md`.
 ## Usage
 
 ```bash
-./moe-pick --model MODEL.gguf --vram-cap 7750 --ctx 32764 \
-  [--engine-bin ~/projects/llama.cpp/build/bin] \
+./moe-pick --model MODEL.gguf --ctx 32764 \
+  [--engine-bin ~/llama.cpp/build/bin] \
   [--ub "1024 2048 4096"] [--kv "q8_0 q4_0"] \
   [--runs 3] [--cooldown 20] [--rounds 2] [--nkvo] [--kv-spill] \
   [--warmup-runs 1] [--cpu-tensors] [--cpu-tensor-min-mb 512] \
