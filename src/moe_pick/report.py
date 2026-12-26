@@ -107,6 +107,8 @@ def _candidate_stats(cid, measures):
     stats["probe_prefill_tps"] = _median([m.get("prefill_tps") for m in probes])
     stats["throttle"] = any(m.get("throttle") for m in runs)
     stats["n_runs"] = len(runs)
+    stats["n_measures"] = len([m for m in measures
+                               if m.get("candidate_id") == cid])
     stats["n_pruned"] = len(pruned)
     stats["prune_note"] = pruned[0].get("note") if pruned else None
     # Realized spec-draft acceptance (v2.2): median over run records that
@@ -261,7 +263,8 @@ def _objective_label(objective):
     return objective
 
 
-def _exclusion_reason(cid, candidates, stats, vectors, eligible, metrics, objective):
+def _exclusion_reason(cid, candidates, stats, vectors, eligible, metrics,
+                      objective, limit=None):
     cand = candidates[cid]
     s = stats[cid]
     if not cand.get("fits"):
@@ -269,6 +272,12 @@ def _exclusion_reason(cid, candidates, stats, vectors, eligible, metrics, object
     if s["n_runs"] == 0:
         if s["n_pruned"]:
             return "pruned by ceiling before any successful run"
+        if s["n_measures"] == 0:
+            # Zero measure records: the candidate never entered the executed
+            # plan — skipped by --limit (found via the user's run review:
+            # feasible-but-unvisited candidates were mislabeled as failed).
+            return (f"not benchmarked (--limit {limit})" if limit
+                    else "not benchmarked (no measure records)")
         return "no successful runs"
     if objective == "prefill" and s["n_probes"] == 0:
         return "no prefill probe"
@@ -290,7 +299,22 @@ def _recommendation_key(s, metrics, objective):
 def write_report(results_path: str, out_md: str, objective: str) -> list[int]:
     """Write report.md; return the Pareto front candidate ids.
 
-    Reads `port` and `nkvo` from the run header for the recommended command
+    Backward-compatible wrapper around write_report_and_recommend (which
+    also returns the recommended pasteable command for terminal output).
+    """
+    front, _cmd = write_report_and_recommend(results_path, out_md, objective)
+    return front
+
+
+def write_report_and_recommend(results_path: str, out_md: str,
+                               objective: str) -> tuple[list[int], str | None]:
+    """Write report.md; return (Pareto front ids, recommended command).
+
+    The recommended command is the pasteable llama-server line for the
+    best front candidate on the objective (None when the front is empty),
+    so the cli can print it to the terminal in addition to the report.
+    """
+    """Reads `port` and `nkvo` from the run header for the recommended command
     (port defaults to 8181 only when absent). Report sections: run metadata
     header (model identity incl. shards, engine bin+commit, machine snapshot,
     objective labelled as a guess when it is the default decode objective,
@@ -363,7 +387,7 @@ def write_report(results_path: str, out_md: str, objective: str) -> list[int]:
         L.append("|---|---|---|")
         for cid in excluded:
             L.append(f"| {cid} | {_flags_cell(candidates[cid], stats[cid])} | "
-                     f"{_exclusion_reason(cid, candidates, stats, vectors, eligible, metrics, objective)} |")
+                     f"{_exclusion_reason(cid, candidates, stats, vectors, eligible, metrics, objective, run.get('limit'))} |")
         L.append("")
     else:
         L.append("None — every candidate is on the Pareto front.")
@@ -408,6 +432,7 @@ def write_report(results_path: str, out_md: str, objective: str) -> list[int]:
         L.append("")
 
     L += ["## Recommended command", ""]
+    recommended_cmd = None
     if front:
         rec_id = min(front, key=lambda cid: (_recommendation_key(stats[cid], metrics, objective), cid))
         rec = candidates[rec_id]
@@ -415,9 +440,11 @@ def write_report(results_path: str, out_md: str, objective: str) -> list[int]:
                  f"(port {port}).")
         L.append("")
         L.append("```bash")
-        L.append(fmt_command(rec, model_path=str(model.get("path") or ""),
-                             engine_bin=str(engine.get("bin") or "llama-server"),
-                             port=port, ctx=int(run.get("ctx") or 0), nkvo=nkvo))
+        recommended_cmd = fmt_command(
+            rec, model_path=str(model.get("path") or ""),
+            engine_bin=str(engine.get("bin") or "llama-server"),
+            port=port, ctx=int(run.get("ctx") or 0), nkvo=nkvo)
+        L.append(recommended_cmd)
         L.append("```")
         L.append("")
         if rec.get("kv") == "q4_0":
@@ -460,4 +487,4 @@ def write_report(results_path: str, out_md: str, objective: str) -> list[int]:
             fh.write("\n".join(L) + "\n")
     except OSError as exc:
         raise ReportError(f"cannot write report {out_md!r}: {exc}") from exc
-    return front
+    return front, recommended_cmd

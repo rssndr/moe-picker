@@ -5,7 +5,7 @@ import os
 import tempfile
 import unittest
 
-from moe_pick.report import write_report
+from moe_pick.report import write_report, write_report_and_recommend
 
 
 def _write_results(path, candidates, measures, header_extra=None):
@@ -158,6 +158,56 @@ class TestCeilingReport(unittest.TestCase):
         c_off, m_off = self._spec_cand(1, 32, (36.0,), accept=None)
         _, text = self._report([c_off], m_off)
         self.assertNotIn("draft acc", text)
+
+
+    def test_not_benchmarked_reason_for_unvisited_candidates(self):
+        """Feasible but never visited (--limit) != visited-but-failed."""
+        c1, m1 = _cand(1, decode_runs=(30,))
+        c2, m2 = _cand(2, decode_runs=(25,))
+        m2 = [dict(m, error="boom", decode_tps=None) if m.get("phase") == "run"
+              else m for m in m2]  # visited but every run errored
+        c3, _ = _cand(3, decode_runs=(20,))
+        m3 = []  # never visited (skipped by --limit)
+        front, text = self._report([c1, c2, c3], m1 + m2 + m3,
+                                   )
+        self.assertIn("not benchmarked", text)
+        self.assertIn("no successful runs", text)
+
+    def test_not_benchmarked_reason_includes_limit(self):
+        c1, m1 = _cand(1, decode_runs=(30,))
+        c2, _ = _cand(2, decode_runs=(25,))
+        with tempfile.TemporaryDirectory() as d:
+            rp = os.path.join(d, "results.jsonl")
+            op = os.path.join(d, "report.md")
+            _write_results(rp, [c1, c2], m1, header_extra={"limit": 1})
+            write_report(rp, op, "decode")
+            with open(op) as f:
+                self.assertIn("not benchmarked (--limit 1)", f.read())
+
+    def test_write_report_and_recommend_returns_command(self):
+        c1, m1 = _cand(1, decode_runs=(30,))
+        with tempfile.TemporaryDirectory() as d:
+            rp = os.path.join(d, "results.jsonl")
+            op = os.path.join(d, "report.md")
+            _write_results(rp, [c1], m1)
+            front, cmd = write_report_and_recommend(rp, op, "decode")
+            self.assertEqual(front, [1])
+            self.assertIsNotNone(cmd)
+            self.assertIn("llama-server", cmd)
+            self.assertIn("-ncmoe", cmd)
+            # wrapper still returns just the front
+            self.assertEqual(write_report(rp, op, "decode"), [1])
+
+    def test_recommend_none_when_front_empty(self):
+        c1, m1 = _cand(1, decode_runs=())
+        m1 = [m for m in m1 if m.get("phase") == "load"]  # no successful runs
+        with tempfile.TemporaryDirectory() as d:
+            rp = os.path.join(d, "results.jsonl")
+            op = os.path.join(d, "report.md")
+            _write_results(rp, [c1], m1)
+            front, cmd = write_report_and_recommend(rp, op, "decode")
+            self.assertEqual(front, [])
+            self.assertIsNone(cmd)
 
 if __name__ == "__main__":
     unittest.main()

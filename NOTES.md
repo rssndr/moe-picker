@@ -203,3 +203,22 @@ guess.
   start directly: first request after load 22.2 t/s vs 36.4 t/s steady
   (~40% cold) — absorbed by the default full-length warmup, which is
   why measured runs stay tight.
+- **Calibration probe hardening (r16, post user-run review)** — the user's
+  262k `--kv-spill` Qwen4 run exposed a chain of probe failures, each
+  found live and fixed in turn: (1) the probe lacked the detected `-ot`
+  stem flags → KV alloc OOM ("failed to allocate buffer for kv cache");
+  (2) with `-ot` added, the probe's KV (5.8 GiB q4_0 @262k) exceeded VRAM
+  headroom → probe switched to `-nkvo`; (3) the `-nkvo` probe *loaded*
+  but calibrated a bogus **1.8 GB/s (probe 3.2 t/s)** — page-cache thrash
+  (model 29.8 GiB mmap + 5.8 GiB KV vs 31.0 GiB RAM) instead of failing.
+  Final guard: skip calibration when `model.size_bytes + probe_kv >
+  0.85 × RAM` (RAM from /proc/meminfo; unknown → skip, fail safe).
+  Live regression of the user's exact failing scenario now prints
+  "bandwidth calibration skipped (probe KV 5.8 GiB in RAM would thrash
+  (model 29.8 GiB + KV vs RAM 31.0 GiB))", benchmarks the visits, and
+  prints the recommended command on the terminal: k=38 with
+  `-ot per_layer_token_embd=CPU` — the user's own qwen4() config class
+  (measured 29.6 t/s, VRAM peak 7648 MB). Same round: report labels
+  feasible-but-unvisited candidates "not benchmarked (--limit N)"
+  instead of "no successful runs", and the recommended command is
+  printed to stdout (previously only in report.md).

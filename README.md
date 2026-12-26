@@ -61,7 +61,12 @@ experts on CPU; live value 20.1 GB/s) — since r15 this probe also runs
 **automatically** when benchmarking with no known bandwidth source
 (`--no-calibrate-bandwidth` disables; explicit `--bw-ram` wins over
 auto, `--calibrate-bandwidth` forces over everything). A failed probe
-degrades gracefully: the run continues without ceiling data. Opt-in `--prune-by-ceiling` skips
+degrades gracefully: the run continues without ceiling data. Since r16
+the probe also carries the detected `-ot` CPU-tensor flags, switches to
+`-nkvo` when its KV cache would exceed VRAM headroom, and is **skipped**
+with an explicit message when model + probe KV would exceed 85% of RAM
+(page-cache thrash guard — a thrashing probe reports bogus bandwidth
+instead of failing). Opt-in `--prune-by-ceiling` skips
 remaining visits of already-measured candidates whose ceiling is more than
 `--prune-margin` (default 15%) below the best measured t/s — candidates
 without ceiling data are never pruned. v1 complete: ceiling model
@@ -106,7 +111,9 @@ fastest). Skip with `--no-warm`.
    `nvidia-smi` clock/VRAM/throttle sampling, interleaved candidate
    ordering (thermal discipline), optional long-prompt prefill probe.
 4. **Report** — Pareto front per objective, dominated/excluded candidates
-   with reasons, KV=q4_0 quality caveats, recommended command.
+   with reasons (feasible-but-unvisited candidates are labelled
+   "not benchmarked (--limit N)"), KV=q4_0 quality caveats, recommended
+   command — written to `report.md` **and printed to the terminal**.
 
 ## Scope (v0.1)
 

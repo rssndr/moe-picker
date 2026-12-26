@@ -90,6 +90,28 @@ Revision history:
   decode t/s × active RAM bytes = effective BW; recorded in
   `bench.calibration`, overrides `--bw-ram`. Live-validated: 20.1 GB/s,
   consistent with the 17.7–19.0 GB/s curve-implied range.
+- r16 (probe hardening + report/terminal fixes, post user-run review):
+  (1) the auto-calibration probe now passes the detected `-ot <stem>=CPU`
+  flags (`ot_flags` param on `calibrate_bw_ram`) — without them the probe
+  OOMed on KV alloc for models whose resident floor needs the CPU-tensor
+  override (user's 262k Qwen4 run). (2) When the probe's KV cache exceeds
+  VRAM headroom (`_probe_kv_overflows`: most-offloaded full-k candidate's
+  resident + KV + margin > cap), the probe runs with `-nkvo` (`nkvo`
+  param); but forcing a multi-GiB KV into RAM alongside a mmap'd model
+  can thrash instead of failing — live-found: Qwen4 29.8 GiB + 5.8 GiB KV
+  vs 31 GiB RAM calibrated a bogus 1.8 GB/s (probe 3.2 t/s). Guard:
+  skip calibration when `model.size_bytes + probe_kv > 0.85 × RAM`
+  (`_ram_total_bytes` reads /proc/meminfo; unknown RAM → skip, fail
+  safe). (3) Report: feasible-but-unvisited candidates are labelled
+  "not benchmarked (--limit N)" instead of "no successful runs"
+  (`_exclusion_reason` limit param, `stats["n_measures"]`). (4) The
+  recommended command is printed to stdout after the report
+  (`write_report_and_recommend` returns `(front, recommended_cmd)`;
+  `write_report` wrapper unchanged). Live-validated: the user's failing
+  262k spill scenario now skips calibration with an explicit thrash
+  message, benchmarks visits, and prints the k=38 `-ot
+  per_layer_token_embd=CPU` command (the user's own qwen4() config
+  class) on the terminal.
 - r15 (auto defaults): `--cpu-tensors` default ON (BooleanOptionalAction;
   --no-cpu-tensors disables); `--spec-grid` default "auto" — ["off",
   "mtp3cpu"] when the model has MTP AND `llama-server --help` advertises

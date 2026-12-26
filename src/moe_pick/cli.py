@@ -16,11 +16,12 @@ import sys
 import time
 
 from .gguf import load_model, ModelError
-from .placement import enumerate_candidates, PlacementError
+from .placement import (enumerate_candidates, find_cpu_tensor_stems,
+                       kv_bytes, PlacementError)
 from .ceiling import annotate_candidate, active_bytes, should_prune
 from .bench import (Server, ClockSampler, make_order, run_candidate, BenchError,
                     BENCH_N_PREDICT, BENCH_PROMPT, parse_timings)
-from .report import write_report, ReportError
+from .report import write_report_and_recommend, ReportError
 
 OBJECTIVES = ("decode", "balanced", "prefill", "load")
 
@@ -127,7 +128,9 @@ def warm_page_cache(shards: list[str], chunk_bytes: int = 8 << 20) -> float:
 
 
 def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[str],
-                     kv_type: str, n_predict: int, log_path: str) -> tuple[float, dict]:
+                     kv_type: str, n_predict: int, log_path: str,
+                     ot_flags: list[str] | None = None,
+                     nkvo: bool = False) -> tuple[float, dict]:
     """Active probe: measure effective RAM bandwidth for expert reads.
 
     Config: -ngl 99 -cmoe → routed experts on CPU (RAM), everything else
@@ -136,10 +139,22 @@ def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[s
     (-ngl 0) was tried and rejected: it makes CPU *compute* the bottleneck
     and underestimates bandwidth ~2.5× (measured 7.4 vs curve-implied 18).
     BW_eff = active RAM expert bytes × measured t/s. One extra server load;
-    warmup request discarded. Returns (bw_gbs, info dict).
+    warmup request discarded. ot_flags: '-ot <stem>=CPU' pairs for detected
+    large global tensors, so the probe fits models whose resident floor
+    exceeds VRAM without them. Returns (bw_gbs, info dict).
     """
     L = model["block_count"]
-    probe_flags = ["-ngl", "99", "-cmoe"]
+    # -ot overrides for detected large global tensors (v2.3): without them
+    # the probe itself OOMs on models like Qwen4 whose always-resident
+    # floor exceeds VRAM (found via the user's 262k run: probe failed to
+    # allocate the KV cache because per_layer_token_embd stayed on GPU).
+    # nkvo: when the probe's KV cache does not fit VRAM headroom, force it
+    # to RAM with the explicit -nkvo flag (works on any engine, unlike
+    # auto-offload which cannot be probed). Found via the user's 262k run:
+    # with -ot applied the probe still OOMed on the KV alloc because their
+    # 1.1.1-dev engine does not auto-offload KV.
+    probe_flags = (["-ngl", "99", "-cmoe"] + list(ot_flags or [])
+                   + (["-nkvo"] if nkvo else []))
     server = Server(engine_bin, model["path"], port=port, base_flags=base_flags)
     try:
         load_s = server.start(probe_flags, log_path)
@@ -150,14 +165,37 @@ def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[s
         if not tps:
             raise BenchError("calibration probe produced no decode t/s")
         cand = {"ncmoe": L, "kv": kv_type}   # -cmoe: all layers' experts on CPU
-        active = active_bytes(model, cand, nkvo=False, seq_len=n_predict)
+        # RAM-side active bytes must match the probe's KV placement so the
+        # bw estimate stays consistent with spill-candidate annotation.
+        active = active_bytes(model, cand, nkvo=nkvo, seq_len=n_predict)
         bw = active["ram"] * tps / 1e9
-        info = {"config": "experts-on-CPU (-ngl 99 -cmoe)", "load_s": round(load_s, 1),
+        info = {"config": ("experts-on-CPU (-ngl 99 -cmoe)"
+                           + (" + KV-on-RAM (-nkvo)" if nkvo else "")),
+                "load_s": round(load_s, 1),
                 "decode_tps": round(tps, 2), "n_predict": n_predict,
+                "nkvo": nkvo,
                 "active_ram_bytes": round(active["ram"]), "bw_ram_gbs": round(bw, 2)}
         return bw, info
     finally:
         server.stop()
+
+
+def _probe_kv_overflows(candidates: list[dict], model: dict, ctx: int,
+                        kv_type: str, margin_mb: int) -> bool:
+    """True when the calibration probe's KV cache exceeds VRAM headroom.
+
+    Uses the most-offloaded full-k candidate's resident bytes (i.e. with
+    any -ot stem variants applied) plus the probe's KV size against the
+    cap minus margin. When True the probe must run with -nkvo.
+    """
+    L = model["block_count"]
+    full_k = [c for c in candidates if c.get("ncmoe") == L]
+    if not full_k:
+        return False
+    resident = min(c["resident_bytes"] for c in full_k)
+    cap_bytes = full_k[0]["vram_cap_bytes"]
+    kv = kv_bytes(model, ctx, kv_type)
+    return resident + kv + margin_mb * 1024 ** 2 > cap_bytes
 
 
 def _error_record(cid: int, order: int, msg: str) -> dict:
@@ -289,6 +327,18 @@ def _detect_vram_total_mb(gpu_index: int = 0) -> int:
             "pass --vram-cap explicitly") from e
 
 
+def _ram_total_bytes() -> int | None:
+    """Total RAM in bytes from /proc/meminfo (None when unavailable)."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
 
@@ -378,10 +428,41 @@ def main(argv=None) -> int:
     calibrate = args.calibrate_bandwidth
     should_calibrate = (calibrate is True) or (calibrate is None and bw_ram is None)
     if should_calibrate:
+        skip_reason = None
+        ot_probe_flags: list[str] = []
+        probe_nkvo = False
         if args.fit_only or not any(c["fits"] for c in candidates):
-            print("moe-pick: bandwidth calibration skipped (fit-only or nothing fits)",
+            skip_reason = "fit-only or nothing fits"
+        else:
+            if args.cpu_tensors:
+                for stem in find_cpu_tensor_stems(
+                        model, args.cpu_tensor_min_mb * 1024 ** 2):
+                    ot_probe_flags += ["-ot", f"{stem['pattern']}=CPU"]
+            probe_nkvo = _probe_kv_overflows(candidates, model, args.ctx,
+                                             kv_grid[0], args.margin_mb)
+            if probe_nkvo:
+                # Forcing the full KV cache into RAM can thrash when the
+                # model (mmap/page-cache) plus KV exceeds RAM — found live:
+                # Qwen4 29.8 GiB + 5.8 GiB KV vs 31 GiB RAM calibrated a
+                # bogus 1.8 GB/s (thrash) instead of failing. Guard: skip
+                # when model + KV would exceed 85% of RAM.
+                ram_total = _ram_total_bytes()
+                probe_kv = kv_bytes(model, args.ctx, kv_grid[0])
+                ram_needed = model.get("size_bytes", 0) + probe_kv
+                if ram_total is None:
+                    skip_reason = "RAM size unknown; -nkvo probe unsafe"
+                elif ram_needed > ram_total * 0.85:
+                    skip_reason = (f"probe KV {probe_kv / 2**30:.1f} GiB in RAM "
+                                   f"would thrash (model "
+                                   f"{model.get('size_bytes', 0) / 2**30:.1f} GiB "
+                                   f"+ KV vs RAM {ram_total / 2**30:.1f} GiB)")
+        if skip_reason:
+            print(f"moe-pick: bandwidth calibration skipped ({skip_reason})",
                   file=sys.stderr)
         else:
+            if probe_nkvo:
+                print("moe-pick: probe KV exceeds VRAM headroom -> probing "
+                      "with -nkvo (KV in RAM)", file=sys.stderr)
             print("moe-pick: calibrating RAM bandwidth (experts-on-CPU probe)...",
                   file=sys.stderr)
             try:
@@ -389,7 +470,8 @@ def main(argv=None) -> int:
                     engine_bin, model, args.port,
                     ["-c", str(args.ctx), "-np", "1"] + extra_flags,
                     kv_grid[0], n_predict,
-                    os.path.join(logs_dir, "calibration.log"))
+                    os.path.join(logs_dir, "calibration.log"),
+                    ot_flags=ot_probe_flags, nkvo=probe_nkvo)
             except BenchError as e:
                 # A failed probe must not kill the run: continue without
                 # ceiling data (same degrade-don't-guess philosophy as the
@@ -522,11 +604,16 @@ def main(argv=None) -> int:
                       f"(candidate {cid}) done", file=sys.stderr)
 
     try:
-        front = write_report(results_path, os.path.join(out_dir, "report.md"),
-                             args.objective)
+        front, recommended_cmd = write_report_and_recommend(
+            results_path, os.path.join(out_dir, "report.md"), args.objective)
     except ReportError as e:
         print(f"moe-pick: report failed: {e}", file=sys.stderr)
         return 2
     print(f"moe-pick: report at {os.path.join(out_dir, 'report.md')}; "
           f"Pareto front: {front}", file=sys.stderr)
+    if recommended_cmd:
+        # Also print to the terminal (stdout, so `2>/dev/null` yields just
+        # the pasteable command); the report file carries it too.
+        print("moe-pick: recommended command:", file=sys.stderr)
+        print(recommended_cmd)
     return 0

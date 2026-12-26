@@ -6,6 +6,7 @@ invocation, and error paths. load_model / engine commit / machine snapshot
 are mocked; placement and report run for real.
 """
 
+import io
 import json
 import os
 import tempfile
@@ -718,6 +719,154 @@ class TestCliFitOnly(unittest.TestCase):
         with open(os.path.join(out_dir, "results.jsonl")) as f:
             header = json.loads(f.readline())
         self.assertIsNone(header["bench"]["bw_ram_gbs"])
+
+
+    def test_calibration_probe_gets_ot_flags(self):
+        # synthetic token_embd stem (~70 MiB) qualifies at min-mb 32;
+        # the probe must receive the same -ot override the candidates get
+        rc, out_dir, mock_cal = self._run_bench_auto(
+            ["--cpu-tensor-min-mb", "32"])
+        self.assertEqual(rc, 0)
+        mock_cal.assert_called_once()
+        self.assertEqual(mock_cal.call_args.kwargs["ot_flags"],
+                         ["-ot", "token_embd=CPU"])
+
+    def test_calibration_probe_no_ot_when_disabled(self):
+        rc, out_dir, mock_cal = self._run_bench_auto(["--no-cpu-tensors"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_cal.call_args.kwargs["ot_flags"], [])
+
+    def test_recommended_command_printed_to_stdout(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["--model", "/fake/model.gguf", "--ctx", "4096",
+                "--ub", "1024", "--kv", "q8_0", "--limit", "1",
+                "--rounds", "1", "--runs", "1", "--cooldown", "0",
+                "--no-warm", "--no-calibrate-bandwidth",
+                "--out-dir", tmp.name]
+        record = {"kind": "measure", "candidate_id": 1, "order": None,
+                  "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
+                  "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
+                  "clock_avg_mhz": 1000.0, "throttle": False, "error": None}
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "_detect_vram_total_mb", return_value=8192), \
+             mock.patch.object(cli, "_engine_supports_spec", return_value=False), \
+             mock.patch.object(cli, "Server"), \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "run_candidate", return_value=[dict(record)]), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as mock_out:
+            rc = cli.main(argv)
+        self.assertEqual(rc, 0)
+        out = mock_out.getvalue()
+        self.assertIn("llama-server", out)
+        self.assertIn("-ngl", out)
+        self.assertIn("-ub", out)
+
+
+    def test_probe_kv_overflows_helper(self):
+        model = _synthetic_model()
+        cands = cli.enumerate_candidates(model, vram_cap_mb=150, ctx=4096,
+                                         ub_grid=[1024], kv_grid=["q8_0"],
+                                         margin_mb=0, cpu_tensors=True,
+                                         cpu_tensor_min_bytes=32 * 1024 ** 2)
+        # most-offloaded full-k resident (ot variant) + KV vs cap 150 MB
+        full_k = [c for c in cands if c["ncmoe"] == 4]
+        resident = min(c["resident_bytes"] for c in full_k)
+        kv = cli.kv_bytes(model, 4096, "q8_0")
+        expect = resident + kv > 150 * 1024 ** 2
+        self.assertEqual(cli._probe_kv_overflows(cands, model, 4096, "q8_0", 0),
+                         expect)
+        # huge cap -> no overflow
+        big = cli.enumerate_candidates(model, vram_cap_mb=100000, ctx=4096,
+                                       ub_grid=[1024], kv_grid=["q8_0"],
+                                       margin_mb=0)
+        self.assertFalse(cli._probe_kv_overflows(big, model, 4096, "q8_0", 0))
+
+    def test_calibrate_bw_ram_nkvo_plumbing(self):
+        resp = {"timings": {"prompt_n": 29, "prompt_ms": 10.0,
+                            "prompt_per_second": 100.0, "predicted_n": 64,
+                            "predicted_ms": 2000.0, "predicted_per_second": 32.0}}
+        with mock.patch.object(cli, "Server") as MockServer, \
+             mock.patch.object(cli, "active_bytes",
+                               return_value={"ram": 5e8, "vram": 1e8}) as mock_active:
+            server = MockServer.return_value
+            server.start.return_value = 1.0
+            server.complete.return_value = resp
+            bw, info = cli.calibrate_bw_ram(
+                "/fake/llama-server", _synthetic_model(), 8181, [], "q8_0", 64,
+                "/tmp/probe-test.log", ot_flags=["-ot", "x=CPU"], nkvo=True)
+            flags = server.start.call_args[0][0]
+            self.assertIn("-nkvo", flags)
+            self.assertIn("-ot", flags)
+            self.assertTrue(mock_active.call_args.kwargs["nkvo"])
+            self.assertTrue(info["nkvo"])
+            self.assertIn("-nkvo", info["config"])
+            self.assertAlmostEqual(bw, 5e8 * 32.0 / 1e9)
+
+    def test_calibrate_bw_ram_default_no_nkvo(self):
+        resp = {"timings": {"prompt_n": 29, "prompt_ms": 10.0,
+                            "prompt_per_second": 100.0, "predicted_n": 64,
+                            "predicted_ms": 2000.0, "predicted_per_second": 32.0}}
+        with mock.patch.object(cli, "Server") as MockServer, \
+             mock.patch.object(cli, "active_bytes",
+                               return_value={"ram": 5e8, "vram": 1e8}) as mock_active:
+            server = MockServer.return_value
+            server.start.return_value = 1.0
+            server.complete.return_value = resp
+            bw, info = cli.calibrate_bw_ram(
+                "/fake/llama-server", _synthetic_model(), 8181, [], "q8_0", 64,
+                "/tmp/probe-test.log")
+            flags = server.start.call_args[0][0]
+            self.assertNotIn("-nkvo", flags)
+            self.assertFalse(mock_active.call_args.kwargs["nkvo"])
+            self.assertFalse(info["nkvo"])
+
+
+    def test_ram_guard_skips_thrashing_nkvo_probe(self):
+        # model 30 GiB + KV 6 GiB vs mocked 31 GiB RAM -> skip, no probe
+        big_model = dict(_synthetic_model())
+        big_model["size_bytes"] = 30 * 1024 ** 3
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        # ctx 1048576 -> synthetic q4_0 KV ~4.5 GiB, so the probe must run
+        # with -nkvo; model 30 GiB + KV 4.5 GiB > 85% of mocked 31 GiB RAM
+        # -> the thrash guard skips calibration entirely.
+        argv = ["--model", "/fake/model.gguf", "--ctx", "1048576",
+                "--kv", "q4_0", "--kv-spill", "--margin-mb", "4000",
+                "--vram-cap", "7750", "--ub", "1024", "--limit", "1",
+                "--rounds", "1", "--runs", "1", "--cooldown", "0",
+                "--no-warm", "--out-dir", tmp.name]
+        record = {"kind": "measure", "candidate_id": 1, "order": None,
+                  "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
+                  "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
+                  "clock_avg_mhz": 1000.0, "throttle": False, "error": None}
+        with mock.patch.object(cli, "load_model", return_value=big_model), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "_engine_supports_spec", return_value=False), \
+             mock.patch.object(cli, "_ram_total_bytes",
+                               return_value=31 * 1024 ** 3), \
+             mock.patch.object(cli, "Server"), \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "run_candidate", return_value=[dict(record)]), \
+             mock.patch.object(cli, "calibrate_bw_ram") as mock_cal:
+            rc = cli.main(argv)
+        self.assertEqual(rc, 0)
+        mock_cal.assert_not_called()  # thrash guard skipped the probe
+        with open(os.path.join(tmp.name, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertIsNone(header["bench"]["bw_ram_gbs"])
+
+    def test_ram_total_bytes_reads_meminfo(self):
+        # real /proc/meminfo on this machine is parseable and positive
+        total = cli._ram_total_bytes()
+        self.assertIsNotNone(total)
+        self.assertGreater(total, 1 * 1024 ** 3)
 
 if __name__ == "__main__":
     unittest.main()
