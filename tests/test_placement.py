@@ -564,6 +564,31 @@ class TestSpecGrid(unittest.TestCase):
         self.assertEqual(cands[0]["draft_kv_bytes"],
                          kv_bytes(m, 1024, "f16", n_layers=2))
 
+    def test_draft_kv_always_f16_not_candidate_type(self):
+        # r19 regression: the MTP draft context's KV cache type is always
+        # f16 regardless of --cache-type-k/v (common_params_speculative_draft
+        # defaults to GGML_TYPE_F16, no CLI flag overrides it;
+        # common_base_params_to_speculative copies it into the draft context
+        # params). Live-verified on Sage @262k q8_0: draft KV alloc = 512 MiB
+        # exactly = 1 layer f16, not the 285 MiB q8_0 would give. Before the
+        # fix the draft cache was sized at the candidate's kv_type, which
+        # underestimated it ~1.9x (q8_0) / ~3.6x (q4_0) and marked
+        # OOM-at-load candidates as fitting.
+        m = make_model(L=4, next_predict_count=1)
+        for kv_type in ("q8_0", "q4_0"):
+            cands = enumerate_candidates(m, vram_cap_mb=100000, ctx=1024,
+                                         ub_grid=[512], kv_grid=[kv_type],
+                                         spec_grid=["off", "mtp3cpu"])
+            by = {(c["ncmoe"], c["spec"]): c for c in cands}
+            spec = by[(2, "mtp3cpu")]
+            off = by[(2, "off")]
+            # main cache at the candidate type, draft cache at f16
+            self.assertEqual(off["kv_bytes"], kv_bytes(m, 1024, kv_type))
+            self.assertEqual(spec["draft_kv_bytes"],
+                             kv_bytes(m, 1024, "f16", n_layers=1))
+            self.assertNotEqual(spec["draft_kv_bytes"],
+                                kv_bytes(m, 1024, kv_type, n_layers=1))
+
     def test_draft_kv_tips_feasibility(self):
         # cap sized so the off candidate fits but the spec candidate
         # (same config + draft KV) does not. ctx=4096 makes the draft KV

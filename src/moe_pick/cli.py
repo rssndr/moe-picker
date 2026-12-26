@@ -352,7 +352,7 @@ def _ram_total_bytes() -> int | None:
 def _preflight_vram(engine_bin: str, model: dict, port: int,
                     base_flags: list[str], candidate: dict,
                     log_path: str, gpu_index: int = 0) -> dict:
-    """Load the worst-case fitting candidate once; measure actual VRAM (r18).
+    """Load one fitting candidate; measure actual VRAM (r18, r19).
 
     The analytic budget folds the compute buffer into margin_mb, but the
     buffer is large (measured 1.7-3.5 GB at b=2048-4096 on this machine)
@@ -360,8 +360,15 @@ def _preflight_vram(engine_bin: str, model: dict, port: int,
     fitting that OOM at load (reproduced live: Sage k=29 @32k loaded at
     7784 MB against a 7680 MB cap). Measure instead of guessing: the
     overhead (measured VRAM minus baseline minus predicted resident+cache)
-    is applied to every fitting candidate's budget, conservatively, since
-    it was measured at the highest-resident candidate.
+    is applied to the candidate's budget, conservatively, since it was
+    measured at the highest-need candidate of its spec variant.
+
+    r19: predicted includes the draft cache bytes (draft_kv_bytes +
+    draft_indexer_bytes) — the MTP draft context has its own always-f16
+    KV cache and its own compute buffer, so the overhead is measured and
+    applied PER SPEC VARIANT by the caller (a draft compute buffer of
+    ~1846 MiB was measured at -c 262144 on Sage; an off-variant overhead
+    would not cover it).
 
     Returns a dict recorded in the run header; load failures degrade to a
     warning (the bench records OOMs honestly per candidate anyway).
@@ -383,7 +390,9 @@ def _preflight_vram(engine_bin: str, model: dict, port: int,
         out["load_ok"] = True
         out["measured_vram_mb"] = used
         predicted = (candidate["resident_bytes"] + candidate["kv_bytes"]
-                     + candidate.get("indexer_bytes", 0))
+                     + candidate.get("indexer_bytes", 0)
+                     + candidate.get("draft_kv_bytes", 0)
+                     + candidate.get("draft_indexer_bytes", 0))
         if baseline is not None:
             out["overhead_mb"] = max(
                 0, round(((used - baseline) * MiB - predicted) / MiB))
@@ -609,67 +618,81 @@ def main(argv=None) -> int:
                   "prune_by_ceiling": args.prune_by_ceiling,
                   "prune_margin": args.prune_margin},
     }
-    # Pre-flight VRAM measurement (r18): the analytic budget folds the
-    # compute buffer into margin_mb, but the buffer is large and grows
-    # with ctx/batch — measure instead of guessing. Walk fitting
-    # candidates from highest predicted need down (max 3 loads): candidates
-    # that OOM at load are demoted with the measured error; the first
-    # successful load yields the compute-buffer overhead, applied
-    # conservatively to every remaining fitting candidate (it was measured
-    # at the highest-resident one).
+    # Pre-flight VRAM measurement (r18, per-variant since r19): the analytic
+    # budget folds compute buffers into margin_mb, but they are large and
+    # grow with ctx/batch — measure instead of guessing. The MTP draft
+    # context adds its own compute buffer and always-f16 KV cache (r19), so
+    # the overhead is measured PER SPEC VARIANT: walk each variant's fitting
+    # candidates from highest predicted need down (max 2 loads per variant,
+    # 4 total); candidates that OOM at load are demoted with the measured
+    # error; the first successful load of a variant yields its overhead,
+    # applied conservatively to that variant's remaining fitting candidates.
     preflight = None
     if not args.fit_only and not args.no_preflight \
             and any(c["fits"] for c in candidates):
         pf_base = (["-c", str(args.ctx), "-np", "1"] + batch_flags
                    + (["-nkvo"] if args.nkvo else []) + extra_flags)
         MiB = 1024 ** 2
-        fitting_sorted = sorted(
-            (c for c in candidates if c["fits"]),
-            key=lambda c: -(c["resident_bytes"] + c["kv_bytes"]
-                            + c.get("indexer_bytes", 0)))
+
+        def need_bytes(c):
+            return (c["resident_bytes"] + c["kv_bytes"]
+                    + c.get("indexer_bytes", 0)
+                    + c.get("draft_kv_bytes", 0)
+                    + c.get("draft_indexer_bytes", 0))
+
+        by_variant = {}
+        for c in sorted((c for c in candidates if c["fits"]),
+                        key=lambda c: -need_bytes(c)):
+            by_variant.setdefault(c["spec"], []).append(c)
         attempts = []
-        overhead_mb = None
-        for worst in fitting_sorted[:3]:
-            print(f"moe-pick: pre-flight VRAM check (candidate {worst['id']}, "
-                  f"k={worst['ncmoe']} {worst['spec']})...", file=sys.stderr)
-            pf = _preflight_vram(
-                engine_bin, model, args.port, pf_base, worst,
-                os.path.join(logs_dir, f"preflight-{worst['id']}.log"))
-            attempts.append(pf)
-            if pf["load_ok"]:
-                overhead_mb = pf["overhead_mb"]
-                break
-            worst["fits"] = False
-            worst["flags"] = []
-            worst["notes"] = (worst["notes"] + " " if worst["notes"] else "") + \
-                f"pre-flight: load failed ({pf['error']}) — demoted"
-            print(f"moe-pick: pre-flight: candidate {worst['id']} failed to "
-                  f"load ({pf['error']}) — demoted", file=sys.stderr)
-        preflight = {"attempts": attempts, "overhead_mb": overhead_mb}
+        overhead_by_variant = {}
+        n_attempts = 0
+        for variant, group in by_variant.items():
+            for worst in group[:2]:
+                if n_attempts >= 4:
+                    break
+                n_attempts += 1
+                print(f"moe-pick: pre-flight VRAM check (candidate {worst['id']}, "
+                      f"k={worst['ncmoe']} {worst['spec']})...", file=sys.stderr)
+                pf = _preflight_vram(
+                    engine_bin, model, args.port, pf_base, worst,
+                    os.path.join(logs_dir, f"preflight-{worst['id']}.log"))
+                attempts.append(pf)
+                if pf["load_ok"]:
+                    overhead_by_variant[variant] = pf["overhead_mb"]
+                    break
+                worst["fits"] = False
+                worst["flags"] = []
+                worst["notes"] = (worst["notes"] + " " if worst["notes"] else "") + \
+                    f"pre-flight: load failed ({pf['error']}) — demoted"
+                print(f"moe-pick: pre-flight: candidate {worst['id']} failed to "
+                      f"load ({pf['error']}) — demoted", file=sys.stderr)
+        preflight = {"attempts": attempts,
+                     "overhead_mb_by_variant": overhead_by_variant}
         run_header["preflight"] = preflight
-        if overhead_mb is not None:
+        for variant, overhead_mb in overhead_by_variant.items():
+            if overhead_mb is None:
+                continue
             effective_margin = max(args.margin_mb, overhead_mb)
             if effective_margin > args.margin_mb:
                 print(f"moe-pick: pre-flight measured {overhead_mb} MB VRAM "
-                      f"overhead (compute buffers) > margin {args.margin_mb} MB "
+                      f"overhead ({variant}) > margin {args.margin_mb} MB "
                       f"— adjusting fit decisions", file=sys.stderr)
             cap_bytes = vram_cap * MiB
             for c in candidates:
-                if not c["fits"]:
+                if not c["fits"] or c["spec"] != variant:
                     continue
-                cache = c["kv_bytes"] + c.get("indexer_bytes", 0)
-                if c["resident_bytes"] + cache + effective_margin * MiB \
-                        > cap_bytes:
+                if need_bytes(c) + effective_margin * MiB > cap_bytes:
                     c["fits"] = False
                     c["flags"] = []
                     c["notes"] = (c["notes"] + " " if c["notes"] else "") + \
                         (f"pre-flight: measured overhead {overhead_mb} MB "
-                         f"(compute buffers) exceeds margin {args.margin_mb} MB; "
-                         f"adjusted need exceeds cap")
-        elif attempts:
+                         f"(compute buffers, {variant}) exceeds margin "
+                         f"{args.margin_mb} MB; adjusted need exceeds cap")
+        if attempts and not any(pf["load_ok"] for pf in attempts):
             print(f"moe-pick: warning: all pre-flight loads failed; analytic "
-                  f"fit decisions kept for the rest — raise --margin-mb if "
-                  f"visits OOM", file=sys.stderr)
+                  f"fit decisions kept for the un-probed candidates — raise "
+                  f"--margin-mb if visits OOM", file=sys.stderr)
         n_fit = sum(1 for c in candidates if c["fits"])
         if attempts:
             print(f"moe-pick: {n_fit}/{len(candidates)} candidates fit after "

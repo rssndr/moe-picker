@@ -488,8 +488,11 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
     -cmoe; shared experts stay on GPU for every k), KV_vram =
     kv_bytes(...) or 0 when nkvo=True (KV cache entirely on CPU via
     -nkvo; recorded in the candidate's kv_location field), and
-    draft_KV_vram = the MTP draft model's own KV cache
-    (kv_bytes over next_predict_count layers) for spec variants != "off"
+    draft_KV_vram = the MTP draft context's own KV cache
+    (kv_bytes over next_predict_count layers **at f16** — the draft
+    context's cache type is always f16 regardless of --cache-type-k/v,
+    source- and live-verified r19; see the comment at the call site) for
+    spec variants != "off"
     (0 for "off"; also 0 under nkvo). -nkvo is a run-level base flag
     added by cli, not a per-candidate flag.
 
@@ -600,10 +603,24 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                         stem_bytes = stem["bytes"] if stem else 0
                         # resident with the stem's tensors moved to CPU (-ot)
                         resident = resident_bytes - stem_bytes
-                        draft_kv = (kv_bytes(model, ctx, kv_type,
+                        # The MTP draft context's KV cache type is ALWAYS f16, independent of
+                        # the candidate's --cache-type-k/v: the draft params struct
+                        # defaults cache_type_k/v to GGML_TYPE_F16 (common.h:365,
+                        # 617) and no CLI flag overrides them;
+                        # common_base_params_to_speculative copies them into the
+                        # draft context params (common/speculative.cpp:3189-3190,
+                        # called from server-context.cpp:1375). Live-verified on
+                        # Sage @262k q8_0: the draft KV alloc that OOMed was
+                        # exactly 512 MiB = 1 layer x 2(K+V) x 2(hkv) x 256(hd)
+                        # x 2 B (f16) x 262144 ctx, not the 285 MiB q8_0 would
+                        # give. The draft indexer cache follows the same context
+                        # cache type. -nkvo IS inherited by the draft context
+                        # (not overridden in common_base_params_to_speculative),
+                        # so draft_vram stays 0 under nkvo.
+                        draft_kv = (kv_bytes(model, ctx, "f16",
                                              n_layers=n_draft_layers)
                                     if variant != "off" else 0)
-                        draft_idx = (indexer_bytes(model, ctx, kv_type,
+                        draft_idx = (indexer_bytes(model, ctx, "f16",
                                                    n_layers=n_draft_layers)
                                      if variant != "off" else 0)
                         draft_cache = draft_kv + draft_idx

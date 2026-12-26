@@ -1017,16 +1017,71 @@ class TestCliFitOnly(unittest.TestCase):
         with open(os.path.join(tmp.name, "results.jsonl")) as f:
             records = [json.loads(l) for l in f if l.strip()]
         header = records[0]
-        self.assertEqual(header["preflight"]["overhead_mb"], 2000)
+        self.assertEqual(header["preflight"]["overhead_mb_by_variant"],
+                         {"off": 2000})
         cands = [r for r in records if r["kind"] == "candidate"]
         demoted = [c for c in cands if not c["fits"] and "pre-flight" in c["notes"]]
         self.assertTrue(demoted)
-        # every remaining fit respects resident+cache+2000 <= 1500
+        # every remaining fit respects resident+cache+draft+2000 <= 1500
         for c in cands:
             if c["fits"]:
                 need = (c["resident_bytes"] + c["kv_bytes"]
-                        + c.get("indexer_bytes", 0)) / 1024 ** 2 + 2000
+                        + c.get("indexer_bytes", 0)
+                        + c.get("draft_kv_bytes", 0)
+                        + c.get("draft_indexer_bytes", 0)) / 1024 ** 2 + 2000
                 self.assertLessEqual(need, 1500)
+
+    def test_preflight_per_variant_overhead(self):
+        # r19: the MTP draft context has its own compute buffer and
+        # always-f16 KV cache, so the pre-flight measures the VRAM overhead
+        # PER SPEC VARIANT and applies each variant's overhead only to that
+        # variant's candidates. Cap 2500 with off-overhead 2000 / mtp
+        # overhead 3000: off candidates (analytic need 136-163 MiB) survive
+        # with 2000 but would be demoted with 3000; mtp candidates
+        # (166-193 MiB) are demoted with 3000 but would survive with 2000 —
+        # so the fit decisions prove each variant got its own overhead.
+        def fake_pf(engine_bin, model, port, base_flags, candidate, log_path):
+            ov = 2000 if candidate["spec"] == "off" else 3000
+            return {"candidate_id": candidate["id"], "load_ok": True,
+                    "measured_vram_mb": 7000, "baseline_vram_mb": 19,
+                    "overhead_mb": ov, "error": None}
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "2500",
+                "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
+                "--margin-mb", "512", "--limit", "50", "--runs", "1",
+                "--rounds", "1", "--cooldown", "0", "--no-warm",
+                "--no-calibrate-bandwidth"]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        record = {"kind": "measure", "candidate_id": 1, "order": None,
+                  "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
+                  "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
+                  "clock_avg_mhz": 1000.0, "throttle": False, "error": None}
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model(next_predict_count=1)), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "_engine_supports_spec", return_value=True), \
+             mock.patch.object(cli, "_preflight_vram", side_effect=fake_pf), \
+             mock.patch.object(cli, "Server"), \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "run_candidate", return_value=[dict(record)]):
+            rc = cli.main(argv + ["--out-dir", tmp.name])
+        self.assertEqual(rc, 0)
+        with open(os.path.join(tmp.name, "results.jsonl")) as f:
+            records = [json.loads(l) for l in f if l.strip()]
+        header = records[0]
+        self.assertEqual(header["preflight"]["overhead_mb_by_variant"],
+                         {"off": 2000, "mtp3cpu": 3000})
+        cands = [r for r in records if r["kind"] == "candidate"]
+        off = [c for c in cands if c["spec"] == "off"]
+        mtp = [c for c in cands if c["spec"] == "mtp3cpu"]
+        self.assertTrue(off and mtp)
+        # off got 2000: all still fit (with 3000 none would)
+        self.assertTrue(all(c["fits"] for c in off))
+        # mtp got 3000: all demoted (with 2000 all would fit)
+        self.assertTrue(all(not c["fits"] for c in mtp))
+        self.assertTrue(all("pre-flight" in c["notes"] for c in mtp))
 
     def test_preflight_load_failure_keeps_analytic_fits_with_warning(self):
         import io
