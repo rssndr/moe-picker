@@ -182,6 +182,21 @@ calibration probe's implied BW_ram is corrected to true BW_ram via
 1/BW_ram = 1/implied − (vram/ram)/BW_vram (live: implied 21.7 ->
 corrected 29.6 GB/s, within 4% of the k-sweep fit 28.5).
 
+**Calibration (r22, two-probe):** probe A (-cmoe, RAM-side dominant)
+plus probe B (lowest fitting k, VRAM-side dominant) solve BOTH
+bandwidths from measurements via the 2x2 system t = ram/BW_ram +
+vram/BW_vram — no guessed defaults (live: Sage BW_ram 28.2 /
+BW_vram 165 GB/s, matching the independent k-sweep fit). Guards:
+conditioning, positivity, plausible ranges; single-probe fallback
+(r21 correction path) when probe B cannot load or the solve is
+implausible. When BW_vram would come only from the hwprobe PEAK
+estimate, or BW_ram is uncorrected implied, ceilings are SKIPPED with
+an explicit reason rather than guessed. Validation scope: short
+sequences (<=32k) on 35B-class hybrid MoE — k-sweep-verified on Sage
+AND Qwen4 (additive RMS 1.6% / 1.25% vs min 5.4% / 2.4%); fitted
+constants differ per model (BW_ram 28.5 vs 17.5, BW_vram 140 vs 380),
+which is why measurement beats defaults.
+
 **Known limit (r19, measured, unchanged by r21):** the ceiling is a
 short-sequence memory-bandwidth bound. At long sequence lengths decode
 slows beyond the model's prediction — measured on Sage k=38 @262k:
@@ -238,9 +253,13 @@ Run-level, before the plan:
   Sage k=29 @32k loaded at 7784 MB vs a 7680 MB cap). The picker loads
   the largest-ub, highest-need fitting candidate of each spec variant
   (max 2 per variant, 4 total; largest ub first because compute buffers
-  grow with ub — r20 review fix), runs one warmup completion, measures
-  the VRAM peak over 3 samples (VRAM grows during inference, not just at
-  load — r20 review fix), demotes candidates that OOM at load, and
+  grow with ub — r20 review fix), runs one warmup completion whose
+  prompt fills the largest batch (prefill file text when given, else
+  the bench prompt repeated to >= max(ub) tokens — r22 review fix;
+  a short prompt never triggers CUDA's large-batch working memory),
+  measures the VRAM peak over 3 samples (VRAM grows during inference,
+  not just at load — r20 review fix), demotes candidates that OOM at
+  load, and
   adjusts the remaining fit decisions by the measured overhead. The
   draft context's own compute buffer (~1846 MiB at 262k) is why the
   measurement is per variant. When all probes fail, un-probed candidates
@@ -248,14 +267,20 @@ Run-level, before the plan:
   bench records any OOM honestly per candidate. Fit-only runs are
   analytic only and optimistic at long ctx.
 
-- **Sampling protocol** (r20, review point 6): one protocol for all
-  candidates in a run — `--temperature` (default 1.0), `--top-p`
-  (0.95), `--top-k` (20), recorded in `bench.sampling`. The default
-  changed from temperature 0 because draft acceptance is
-  sampling-dependent: measured on Sage, the mtp3cpu speedup was +43% at
-  temp 0 (88.5% acceptance) but -3% at temp 1.0/top_p 0.95/top_k 20
-  (~51% acceptance). `--temperature 0` restores the legacy protocol;
-  runs before r20 used it.
+- **Sampling protocol** (r20/r22, review points 6 + round-3 item 3):
+  one protocol for all candidates in a run — `--temperature` (default
+  1.0), `--top-p` (0.95), `--top-k` (20), `--seed` (default 42, fixed
+  so sampled runs are deterministic — measured: t/s spread 1.43 with
+  seed vs 4.32 without, acceptance identical vs varying 0.449-0.534),
+  all recorded in `bench.sampling`. `--prompt-file` replaces the bench
+  prompt (recorded in `bench.prompt_file`) so benchmarks can match
+  actual usage — draft acceptance is content-dependent (measured:
+  0.505 prose vs 0.595 code). The default changed from temperature 0
+  (r20) because draft acceptance is sampling-dependent: measured on
+  Sage, the mtp3cpu speedup was +43% at temp 0 (88.5% acceptance) but
+  -3% at temp 1.0/top_p 0.95/top_k 20 (~51% acceptance).
+  `--temperature 0` restores the legacy protocol; runs before r20 used
+  it.
 
 Per candidate:
 

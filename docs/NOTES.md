@@ -436,3 +436,81 @@ to separate config effects from page-cache warming:
   reviewer's original suggestion) would measure BW_vram directly
   instead of relying on the --bw-vram setting; ill-conditioned when
   the fitting k-range is narrow (long ctx), so it needs care.
+
+## External review round 3 (r22) — validation log
+
+Four open items from the round-2 review; item 1 (default-flags ceiling
+miscalibration) fixed first as requested.
+
+### Item 1 — two-probe calibration + ceiling skip rule
+
+The reviewer's preferred option implemented: probe A (-cmoe, RAM-side
+dominant) + probe B (lowest fitting k values, tried in order until one
+loads, VRAM-side dominant) solve BOTH bandwidths from the 2x2 system
+t = ram/BW_ram + vram/BW_vram, with conditioning/positivity/range
+guards and single-probe fallback. Live on Sage @32k with DEFAULT flags
+(no --bw-ram/--bw-vram): solved BW_ram = 28.2 GB/s, measured
+BW_vram = 165 GB/s — both within ~10% of the independent 4-point
+k-sweep fit (28.5 / ~140-150); vs-ceiling annotations 93-96% across
+k=31-34. Skip rule: when BW_vram would come only from the hwprobe PEAK
+estimate, or BW_ram is the probe's uncorrected implied value, ceilings
+are skipped with an explicit reason (stderr + header) instead of
+showing misleading numbers. The reviewer's observation that "effective
+BW_vram isn't really a bandwidth" (it absorbs GPU compute time and
+varies per model/ctx) is answered by design: the two-probe measures it
+per run for the actual model and context — the Qwen4 sweep below shows
+the fitted constants differ substantially between models (BW_ram 17.5
+vs Sage 28.5; BW_vram 380 vs 140), which is exactly why per-run
+measurement beats any hardcoded default.
+
+### Item 2 — pre-flight warmup fills the batch
+
+The warmup completion now uses the prefill file's text when given,
+otherwise the bench prompt repeated to >= max(ub) tokens, so CUDA's
+large-batch working memory is allocated before the VRAM peak is
+measured (a ~30-token prompt never fills ub=4096; a later long-prefill
+probe could OOM after a passed pre-flight). Prefill file read moved
+before the pre-flight block.
+
+### Item 3 — fixed seed + prompt file, with measurements
+
+--seed (default 42) in every payload, recorded in bench.sampling;
+--prompt-file replaces the bench prompt (recorded, threaded through
+run_candidate / calibration probes / pre-flight warmup). Measured on
+Sage mtp3cpu @32k, temp 1.0/top_p 0.95/top_k 20, n_predict 256,
+5 runs each:
+- prose prompt, seed 42: t/s spread 1.43, acceptance identical 0.505
+  across all runs (deterministic; spread is thermal-only, same as
+  temp 0's ~1.3 t/s — default --runs 3 stays)
+- prose prompt, seed -1 (random): spread 4.32, acceptance varying
+  0.449-0.534 (3x noisier — the reviewer's concern confirmed)
+- code prompt, seed 42: acceptance 0.595 vs prose 0.505 — content
+  dependence confirmed; users should benchmark with --prompt-file
+  matching their actual usage
+- off k=32 reference, seed 42: spread 1.84
+
+### Item 4 — Qwen4 k-sweep (generalization)
+
+Qwen4-35B-A3B-UD-IQ4_XS (qwen4exp: indexer cache, MTP layer, IQ4_XS)
+@32k q8_0, -ot per_layer_token_embd=CPU, short prompt, temp 0, k in
+{30,34,38,41}, two passes in opposite orders (mirrors the Sage sweep):
+
+| k | pass1 t/s | pass2 t/s | ram MiB | vram MiB | implied p1/p2 |
+|---|---|---|---|---|---|
+| 30 | 35.99 | 35.39 | 390 | 1653 | 14.72 / 14.47 |
+| 34 | 32.49 | 33.17 | 442 | 1601 | 15.06 / 15.37 |
+| 38 | 29.31 | 28.66 | 494 | 1549 | 15.18 / 14.85 |
+| 41 | 27.67 | 27.88 | 536 | 1506 | 15.57 / 15.68 |
+
+- k=30 has the lowest implied BW in BOTH passes (14.72 running first,
+  14.47 running last) and k=41 the highest (15.57/15.68) — the
+  additive signature reproduces on a second architecture with a
+  different layout (indexer cache ~400 MiB larger vram side).
+- Model fit on the 8 points: min RMS 2.4% vs additive 1.25% — additive
+  wins on both models (Sage: 5.4% vs 1.6%).
+- Fitted constants differ per model (Qwen4: BW_ram 17.5, BW_vram 380;
+  Sage: 28.5, 140) — per-run two-probe measurement handles this; no
+  hardcoded defaults needed.
+- README now states the validation scope explicitly: short sequences
+  (<=32k) on 35B-class hybrid MoE models; long-ctx ceilings remain
+  optimistic estimates (attention compute unmodeled).

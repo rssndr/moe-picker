@@ -5,6 +5,24 @@ Build contract, originally written for v0's four parallel coding tasks
 r19. Design spec: `ARCHITECTURE.md` (same folder, see Phasing).
 
 Revision history:
+- r22 (review round 3): (1) TWO-PROBE calibration — `calibrate_bw_ram`
+  gains `probe_b_ncmoe` (list of k values tried in order until one
+  loads) and solves BOTH bandwidths from measurements via the 2x2
+  system t = ram/BW_ram + vram/BW_vram (guards: conditioning,
+  positivity, plausible ranges; single-probe r21 path kept as
+  fallback and for explicit --bw-vram). Info records probe_a/probe_b/
+  two_probe/bw_vram_gbs_measured. (2) Ceiling skip rule: when BW_vram
+  would come only from the hwprobe PEAK estimate, or BW_ram is the
+  probe's uncorrected implied value, ceiling annotations are skipped
+  with an explicit reason (stderr + bench.ceiling_skip_reason,
+  bw_vram_source="hwprobe-peak"). (3) Pre-flight warmup fills the
+  batch: warmup_prompt = prefill file text when given, else the bench
+  prompt repeated to >= max(ub) tokens (`_preflight_vram` gains
+  warmup_prompt; the prefill file read moved before the pre-flight
+  block). (4) `--seed` (default 42) in every completion payload,
+  recorded in bench.sampling; `--prompt-file` replaces the bench
+  prompt (bench.prompt_file), threaded through run_candidate (new
+  prompt param), the calibration probes and the pre-flight warmup.
 - r21 (additive ceiling model + calibration correction; review point 5
   confirmed by k-sweep): `ceiling_tps` is now additive —
   t = ram/BW_ram + vram/BW_vram, ceiling = 1/t, basis

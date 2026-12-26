@@ -36,6 +36,7 @@ anything.
   [--spec-grid auto|"off mtp1cpu mtp3cpu mtp3gpu"] \
   [--runs 3] [--rounds 2] [--cooldown 20] [--warmup-runs 1] \
   [--n-predict 64] [--temperature 1.0] [--top-p 0.95] [--top-k 20] \
+  [--seed 42] [--prompt-file FILE] \
   [--limit N] [--objective decode|balanced|prefill|load] \
   [--nkvo] [--kv-spill] [--no-cpu-tensors] [--cpu-tensor-min-mb 512] \
   [--prefill-file FILE] [--extra-flags "-fa on -b 4096"] \
@@ -84,15 +85,17 @@ to the terminal), `logs/` (per-candidate server stderr).
   default), every candidate gets a predicted decode ceiling; the report
   shows a `vs ceiling` column. ≥90% of ceiling means bandwidth-bound:
   stop tuning flags. The model is additive (t = ram/BW_ram +
-  vram/BW_vram — k-sweep-verified, r21) and the calibration corrects
-  the probe's implied BW_ram to true BW_ram. `--bw-vram` should be the
-  EFFECTIVE VRAM bandwidth (absorbs GPU compute; ~140 GB/s fitted vs
-  ~300 peak on the dev machine). The ceiling is a short-sequence
-  memory-bandwidth bound — at long sequence lengths attention compute
-  adds an unmodeled term (measured: ~17% t/s drop at 60k context on a
-  hybrid MoE), so treat ceilings at long ctx as optimistic.
-  `--prune-by-ceiling` (default off) skips visits of candidates far
-  below the best measured t/s.
+  vram/BW_vram) and calibration is two-probe (r22): both bandwidths
+  are solved from measurements, so no `--bw-ram`/`--bw-vram` guessing
+  is needed on default runs. **Validation scope: short sequences
+  (<=32k context) on 35B-class hybrid MoE models** — k-sweep-verified
+  on Sage and Qwen4 (r21/r22). At long sequence lengths attention
+  compute adds an unmodeled term (measured: ~17% t/s drop at 60k
+  context), so treat ceilings at long ctx as optimistic estimates.
+  If calibration cannot measure both bandwidths (e.g. fit-only runs),
+  ceilings are skipped with an explicit reason rather than guessed
+  from peak bandwidth figures. `--prune-by-ceiling` (default off)
+  skips visits of candidates far below the best measured t/s.
 - **Auto `-ot` CPU tensors** (default on) — detects large always-resident
   global tensors (≥ `--cpu-tensor-min-mb`) and emits `-ot <stem>=CPU`
   variants with exact byte math. `token_embd.weight` is always CPU-resident
