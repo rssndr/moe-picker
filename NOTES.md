@@ -152,6 +152,14 @@ guess.
   resident + margin <= cap, marked kv_location="ram-spill" with a ⚠
   report label; live-validated (Tiel k=39 at 262k: 33.6 t/s, VRAM peak
   7364 MB = resident + compute, KV in RAM — results/spill-demo/).
+- **Auto VRAM cap (r14) + the nvidia-smi/CUDA discrepancy:** omitting
+  --vram-cap now auto-detects nvidia-smi memory.total minus
+  --vram-reserve-mb (default 512). Measured on this machine: nvidia-smi
+  reports 8192 MB total but CUDA can allocate only 7839 MB (driver-
+  reserved ~353 MB, visible in llama-server's CUDA init log) — the
+  reserve covers the gap; the header records total/reserve/source so
+  the derivation is always auditable. --model and --ctx stay required:
+  usage choices, not hardware facts.
 - **Auto -ot discovery (v2.3):** the user's hand-written qwen4() command
   uses `-ot per_layer_token_embd=CPU` + a background `cat shard2 >
   /dev/null` page-cache warm. Tensor data confirmed shard 2 is 100%

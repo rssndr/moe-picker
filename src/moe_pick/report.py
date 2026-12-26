@@ -319,7 +319,14 @@ def write_report(results_path: str, out_md: str, objective: str) -> list[int]:
     L.append(f"- Machine: `{json.dumps(run.get('machine') or {})}`")
     L.append(f"- Objective: {_objective_label(objective)}")
     L.append(f"- Context (-c): {run.get('ctx')}")
-    L.append(f"- VRAM cap: {run.get('vram_cap_mb')} MB")
+    cap_line = f"- VRAM cap: {run.get('vram_cap_mb')} MB"
+    cap_src = run.get("vram_cap_source")
+    if cap_src == "auto":
+        cap_line += (f" (auto: total {run.get('vram_total_mb')} MB - "
+                     f"reserve {run.get('vram_reserve_mb')} MB)")
+    elif cap_src:
+        cap_line += f" ({cap_src})"
+    L.append(cap_line)
     L.append(f"- KV offload (-nkvo): {json.dumps(nkvo)}")
     L.append(f"- Port: {port}")
     L.append(f"- Runs: {run.get('runs')}, cooldown: {run.get('cooldown_s')} s")

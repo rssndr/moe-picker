@@ -155,7 +155,12 @@ def build_parser() -> argparse.ArgumentParser:
         prog="moe-pick",
         description="Recommend llama.cpp flags for an MoE GGUF under a VRAM cap (v0).")
     p.add_argument("--model", required=True, help="path to the GGUF (shard 1 for split models)")
-    p.add_argument("--vram-cap", type=int, required=True, help="VRAM cap in MB")
+    p.add_argument("--vram-cap", type=int, default=None, metavar="MB",
+                   help="VRAM cap in MB (default: auto — nvidia-smi "
+                        "memory.total minus --vram-reserve-mb)")
+    p.add_argument("--vram-reserve-mb", type=int, default=512, metavar="MB",
+                   help="reserve subtracted from the auto-detected VRAM total "
+                        "(default: 512 MB; ignored with explicit --vram-cap)")
     p.add_argument("--ctx", type=int, required=True, help="context length (-c)")
     p.add_argument("--engine-bin", default="llama-server",
                    help="llama-server binary or the dir containing it")
@@ -233,8 +238,56 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _detect_vram_total_mb(gpu_index: int = 0) -> int:
+    """Total VRAM of GPU `gpu_index` in MiB via nvidia-smi.
+
+    Raises BenchError with an actionable message when detection fails —
+    the caller then asks for an explicit --vram-cap (never guess).
+    """
+    cmd = ["nvidia-smi", "-i", str(gpu_index),
+           "--query-gpu=memory.total", "--format=csv,noheader,nounits"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except FileNotFoundError as e:
+        raise BenchError(
+            "nvidia-smi not found on PATH; pass --vram-cap explicitly") from e
+    if res.returncode != 0:
+        raise BenchError(
+            f"nvidia-smi memory.total failed: {res.stderr.strip()}; "
+            "pass --vram-cap explicitly")
+    try:
+        return int(res.stdout.strip().splitlines()[0])
+    except (ValueError, IndexError) as e:
+        raise BenchError(
+            f"cannot parse nvidia-smi output {res.stdout!r}; "
+            "pass --vram-cap explicitly") from e
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+
+    # Resolve the VRAM cap: explicit flag wins; otherwise auto-detect.
+    vram_cap_source = "explicit"
+    vram_total_mb = None
+    if args.vram_cap is not None:
+        vram_cap = args.vram_cap
+    else:
+        try:
+            vram_total_mb = _detect_vram_total_mb()
+        except BenchError as e:
+            print(f"moe-pick: {e}", file=sys.stderr)
+            return 2
+        vram_cap = vram_total_mb - args.vram_reserve_mb
+        vram_cap_source = "auto"
+        if vram_cap <= 0:
+            print(f"moe-pick: auto VRAM cap {vram_cap} MB (total "
+                  f"{vram_total_mb} - reserve {args.vram_reserve_mb}) is not "
+                  "positive; pass --vram-cap explicitly", file=sys.stderr)
+            return 2
+        print(f"moe-pick: auto VRAM cap {vram_cap} MB "
+              f"(total {vram_total_mb} - reserve {args.vram_reserve_mb})",
+              file=sys.stderr)
+
     out_dir = args.out_dir or f"run-{time.strftime('%Y%m%d-%H%M%S')}"
     logs_dir = os.path.join(out_dir, "logs")
     os.makedirs(logs_dir, exist_ok=True)
@@ -251,7 +304,7 @@ def main(argv=None) -> int:
     spec_grid = args.spec_grid.split()
     try:
         candidates = enumerate_candidates(
-            model, vram_cap_mb=args.vram_cap, ctx=args.ctx,
+            model, vram_cap_mb=vram_cap, ctx=args.ctx,
             ub_grid=ub_grid, kv_grid=kv_grid,
             nkvo=args.nkvo, margin_mb=args.margin_mb,
             spec_grid=spec_grid, kv_spill=args.kv_spill,
@@ -323,7 +376,10 @@ def main(argv=None) -> int:
                    "version": _engine_version(engine_bin)},
         "machine": machine,
         "objective": args.objective, "ctx": args.ctx,
-        "vram_cap_mb": args.vram_cap, "nkvo": args.nkvo, "kv_spill": args.kv_spill,
+        "vram_cap_mb": vram_cap, "vram_cap_source": vram_cap_source,
+        "vram_total_mb": vram_total_mb,
+        "vram_reserve_mb": (args.vram_reserve_mb if vram_cap_source == "auto" else None),
+        "nkvo": args.nkvo, "kv_spill": args.kv_spill,
         "cpu_tensors": args.cpu_tensors,
         "cpu_tensor_min_mb": args.cpu_tensor_min_mb, "port": args.port,
         "runs": args.runs, "cooldown_s": args.cooldown,
@@ -349,7 +405,7 @@ def main(argv=None) -> int:
 
     feasible = [c for c in candidates if c["fits"]]
     print(f"moe-pick: {len(feasible)}/{len(candidates)} candidates fit under "
-          f"{args.vram_cap} MB VRAM cap", file=sys.stderr)
+          f"{vram_cap} MB VRAM cap", file=sys.stderr)
 
     if not args.fit_only and feasible:
         if args.limit is not None:

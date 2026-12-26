@@ -484,5 +484,78 @@ class TestCliFitOnly(unittest.TestCase):
         for k, c in pair.items():
             self.assertLess(c["resident_bytes"], base_by_k[k]["resident_bytes"])
 
+
+    def _run_without_cap(self, extra_args, detect=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["--model", "/fake/model.gguf", "--ctx", "4096",
+                "--ub", "1024", "--kv", "q8_0", "--fit-only",
+                "--out-dir", tmp.name] + extra_args
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
+             mock.patch.object(cli, "_engine_version", return_value="v-test"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "_detect_vram_total_mb",
+                               side_effect=detect) as mock_detect:
+            rc = cli.main(argv)
+        return rc, tmp.name, mock_detect
+
+    def test_vram_cap_auto_default(self):
+        rc, out_dir, mock_detect = self._run_without_cap(
+            [], detect=lambda: 7839)
+        self.assertEqual(rc, 0)
+        mock_detect.assert_called_once()
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["vram_cap_mb"], 7839 - 512)
+        self.assertEqual(header["vram_cap_source"], "auto")
+        self.assertEqual(header["vram_total_mb"], 7839)
+        self.assertEqual(header["vram_reserve_mb"], 512)
+        with open(os.path.join(out_dir, "report.md")) as f:
+            self.assertIn("(auto: total 7839 MB - reserve 512 MB)", f.read())
+
+    def test_vram_cap_auto_custom_reserve(self):
+        rc, out_dir, _ = self._run_without_cap(
+            ["--vram-reserve-mb", "256"], detect=lambda: 7839)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["vram_cap_mb"], 7839 - 256)
+        self.assertEqual(header["vram_reserve_mb"], 256)
+
+    def test_vram_cap_explicit_skips_detection(self):
+        rc, out_dir, mock_detect = self._run_without_cap(
+            ["--vram-cap", "7750"], detect=lambda: 7839)
+        self.assertEqual(rc, 0)
+        mock_detect.assert_not_called()
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            header = json.loads(f.readline())
+        self.assertEqual(header["vram_cap_mb"], 7750)
+        self.assertEqual(header["vram_cap_source"], "explicit")
+        self.assertIsNone(header["vram_total_mb"])
+
+    def test_vram_cap_detection_failure_returns_2(self):
+        from moe_pick.bench import BenchError
+        rc, _, _ = self._run_without_cap(
+            [], detect=mock.Mock(side_effect=BenchError("nvidia-smi not found")))
+        self.assertEqual(rc, 2)
+
+    def test_detect_vram_total_mb_parses_nvidia_smi(self):
+        with mock.patch.object(cli.subprocess, "run") as mock_run:
+            mock_run.return_value = mock.Mock(
+                returncode=0, stdout="7839\n", stderr="")
+            self.assertEqual(cli._detect_vram_total_mb(), 7839)
+            cmd = mock_run.call_args[0][0]
+            self.assertTrue(any("memory.total" in c for c in cmd))
+
+    def test_detect_vram_total_mb_failure_message(self):
+        from moe_pick.bench import BenchError
+        with mock.patch.object(cli.subprocess, "run") as mock_run:
+            mock_run.return_value = mock.Mock(returncode=1, stdout="", stderr="boom")
+            with self.assertRaises(BenchError) as ctx:
+                cli._detect_vram_total_mb()
+            self.assertIn("--vram-cap explicitly", str(ctx.exception))
+
 if __name__ == "__main__":
     unittest.main()

@@ -90,6 +90,15 @@ Revision history:
   decode t/s × active RAM bytes = effective BW; recorded in
   `bench.calibration`, overrides `--bw-ram`. Live-validated: 20.1 GB/s,
   consistent with the 17.7–19.0 GB/s curve-implied range.
+- r14 (auto VRAM cap): `--vram-cap` is no longer required; omitted, the
+  cli auto-detects nvidia-smi `memory.total` (GPU 0) minus
+  `--vram-reserve-mb` (default 512 MB). Explicit flag wins; detection
+  failure is a loud error asking for an explicit cap (never guess).
+  Header gains vram_cap_source / vram_total_mb / vram_reserve_mb;
+  report shows the auto derivation. Caveat documented: nvidia-smi total
+  (8192 MB here) exceeds CUDA-usable VRAM (7839 MB) by driver-reserved
+  memory — the reserve covers it; tune --vram-reserve-mb or pass an
+  explicit cap. Live-validated: auto cap 7680 MB (8192 - 512).
 - r13 (v2.3, auto -ot variants): `find_cpu_tensor_stems` detects large
   always-resident global tensors (embd/other groups, layer is None,
   grouped by name stem, >= cpu_tensor_min_bytes); `enumerate_candidates`

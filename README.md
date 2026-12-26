@@ -15,6 +15,7 @@ module interfaces: `V0-BUILD.md`.
   [--n-predict 256] [--extra-flags "-fa on -b 4096"] \
   [--objective decode|balanced|prefill|load] \
   [--prefill-file ~/projects/bench/engine-comparison/prefill.txt] \
+  [--vram-cap 7750] [--vram-reserve-mb 512] \
   [--limit N] [--fit-only] [--no-warm] [--out-dir DIR] [--margin-mb 512] \
   [--bw-ram 18] [--bw-vram 300] [--ceiling-seq-len 128] \
   [--calibrate-bandwidth] [--prune-by-ceiling] [--prune-margin 0.15] \
@@ -24,6 +25,14 @@ module interfaces: `V0-BUILD.md`.
 Outputs (in `--out-dir`, default `run-<timestamp>`): `results.jsonl`
 (machine-readable run record), `report.md` (Pareto front + pasteable
 recommended command), `logs/` (per-candidate server stderr).
+
+`--vram-cap` is optional: omitted, it auto-detects nvidia-smi
+`memory.total` minus `--vram-reserve-mb` (default 512 MB) — note
+nvidia-smi's total can exceed CUDA-usable VRAM by a few hundred MB
+(driver-reserved; 8192 vs 7839 on this machine), which the reserve
+covers. The resolved cap, source, total and reserve are recorded in the
+run header and shown in the report. `--model` and `--ctx` remain
+required (usage choices, not hardware facts).
 
 `--fit-only` enumerates the feasible frontier and writes the report without
 loading any model — useful for checking pruning before spending load time.
