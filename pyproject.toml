@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moe-picker"
+dynamic = ["version"]
+description = "Pick the best llama.cpp offload flags for an MoE GGUF under your VRAM cap — enumerates candidates, benchmarks them, recommends a command."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{name = "Andrea Rossetti"}]
+keywords = ["llama.cpp", "moe", "gguf", "vram", "offload", "benchmark"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.scripts]
+moe-pick = "moe_pick.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = {attr = "moe_pick.__init__.__version__"}

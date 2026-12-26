@@ -13,12 +13,37 @@ Python 3 stdlib only. Docs: [ARCHITECTURE](docs/ARCHITECTURE.md) ·
   attention/recurrent layouts supported)
 - A recent llama.cpp build with `-ncmoe`/`-cmoe` support
 - An NVIDIA GPU with `nvidia-smi`
-- python3 (stdlib only, no packaging needed)
+- python3 >= 3.10 (stdlib only — zero third-party dependencies)
+
+## Installation
+
+Run straight from the repo (no install needed):
+
+```bash
+./moe-pick --model model.gguf --ctx 32768
+```
+
+Or install the package (provides the `moe-pick` command everywhere).
+On externally-managed systems (Arch, Debian, ... — PEP 668) use
+`pipx` or a venv, not system pip:
+
+```bash
+pipx install .            # from a repo checkout (pipx manages a venv for you)
+# or
+python3 -m venv .venv && .venv/bin/pip install .
+```
+
+For development, an editable install tracks your working tree:
+
+```bash
+.venv/bin/pip install -e .
+```
 
 ## Quick start
 
 ```bash
-./moe-pick --model model.gguf --ctx 32768 --engine-bin ~/llama.cpp/build/bin
+moe-pick --model model.gguf --ctx 32768 --engine-bin ~/llama.cpp/build/bin
+# (or ./moe-pick from a repo checkout, without installing)
 ```
 
 Only `--model` and `--ctx` are required (usage choices, not hardware
@@ -30,7 +55,7 @@ anything.
 ## Usage
 
 ```bash
-./moe-pick --model MODEL.gguf --ctx CTX \
+moe-pick --model MODEL.gguf --ctx CTX \
   [--engine-bin DIR_OR_BINARY] [--vram-cap MB] [--vram-reserve-mb 512] \
   [--ub "1024 2048 4096"] [--kv "q8_0 q4_0"] [--margin-mb 512] \
   [--spec-grid auto|"off mtp1cpu mtp3cpu mtp3gpu"] \
@@ -46,7 +71,7 @@ anything.
   [--prune-by-ceiling] [--prune-margin 0.15] [--port PORT]
 ```
 
-Run `./moe-pick --help` for the full flag reference. Outputs (in
+Run `moe-pick --help` for the full flag reference. Outputs (in
 `--out-dir`, default `run-<timestamp>`): `results.jsonl` (machine-readable
 run record), `report.md` (Pareto front + recommended command, also printed
 to the terminal), `logs/` (per-candidate server stderr).
