@@ -143,86 +143,162 @@ def warm_page_cache(shards: list[str], chunk_bytes: int = 8 << 20) -> float:
     return time.monotonic() - t0
 
 
+def _run_bw_probe(engine_bin: str, model: dict, port: int,
+                  base_flags: list[str], kv_type: str, n_predict: int,
+                  log_path: str, moe_flags: list[str], ncmoe: int,
+                  ot_flags: list[str], nkvo: bool,
+                  sampling: dict | None) -> dict:
+    """One bandwidth probe server load (r22 refactor of calibrate_bw_ram).
+
+    moe_flags are the placement flags ("-cmoe" or "-ncmoe k"); ncmoe is
+    the k used for active_bytes (L for -cmoe). Returns a dict with tps,
+    load_s and the active bytes for that placement. Raises BenchError on
+    load/request failure.
+    """
+    probe_flags = (["-ngl", str(model["block_count"] + 1)] + moe_flags
+                   + list(ot_flags) + (["-nkvo"] if nkvo else []))
+    server = Server(engine_bin, model["path"], port=port,
+                    base_flags=base_flags, sampling=sampling)
+    try:
+        load_s = server.start(probe_flags, log_path)
+        server.complete(BENCH_PROMPT, n_predict=min(32, n_predict))  # warmup
+        resp = server.complete(BENCH_PROMPT, n_predict=n_predict)
+        tps = parse_timings(resp)["decode_tps"]
+        if not tps:
+            raise BenchError("calibration probe produced no decode t/s")
+        cand = {"ncmoe": ncmoe, "kv": kv_type}
+        # RAM-side active bytes must match the probe's KV placement so the
+        # bw estimate stays consistent with spill-candidate annotation.
+        active = active_bytes(model, cand, nkvo=nkvo, seq_len=n_predict)
+        return {"tps": tps, "load_s": load_s, "active": active,
+                "ncmoe": ncmoe}
+    finally:
+        server.stop()
+
+
 def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[str],
                      kv_type: str, n_predict: int, log_path: str,
                      ot_flags: list[str] | None = None,
                      nkvo: bool = False,
                      sampling: dict | None = None,
-                     bw_vram_gbs: float | None = None) -> tuple[float, dict]:
-    """Active probe: measure effective RAM bandwidth for expert reads.
+                     bw_vram_gbs: float | None = None,
+                     probe_b_ncmoe: list[int] | None = None) -> tuple[float, dict]:
+    """Active calibration of the additive ceiling model's bandwidths (r22).
 
-    Config: -ngl L+1 -cmoe → routed experts on CPU (RAM), everything else
-    (attention, shared experts, output, KV) on GPU. This matches the
-    candidate regime where RAM expert reads bind. An all-CPU probe
-    (-ngl 0) was tried and rejected: it makes CPU *compute* the bottleneck
-    and underestimates bandwidth ~2.5× (measured 7.4 vs curve-implied 18).
-    BW_eff = active RAM expert bytes × measured t/s — the IMPLIED
-    bandwidth. r21: since the ceiling model is additive (r21 k-sweep),
-    the implied value underestimates true BW_ram (the token time includes
-    the VRAM-side term); when bw_vram_gbs is given the result is
-    corrected via 1/BW_ram = 1/bw_implied - (vram/ram)/BW_vram, and the
-    info dict records both (bw_ram_implied_gbs, bw_ram_gbs,
-    bw_correction). One extra server load; warmup request discarded. ot_flags: '-ot <stem>=CPU' pairs for detected
-    large global tensors, so the probe fits models whose resident floor
-    exceeds VRAM without them. Returns (bw_gbs, info dict).
+    TWO-PROBE (r22, review round 3 item 1): probe A runs -cmoe (all routed
+    experts on CPU — RAM-side dominant) and probe B runs -ncmoe k_B at the
+    lowest fitting k (VRAM-side dominant). Each token's time is
+    t = ram/BW_ram + vram/BW_vram, so two probes give two equations and
+    BOTH bandwidths are solved from measurements — no guessed BW_vram:
+        [ram_A vram_A] [1/BW_ram]   [t_A]
+        [ram_B vram_B] [1/BW_vram] = [t_B]
+    Guards: conditioning (det relative to the products), positivity and
+    plausible ranges; on any failure it falls back to the single-probe
+    path below. probe_b_ncmoe is a list of candidate k values tried in
+    order until one loads (the lowest analytic-fitting k can OOM at load
+    at long ctx — the analytic budget folds compute buffers into the
+    margin); None/empty selects the single-probe path directly.
+
+    SINGLE-PROBE path (r21): probe A only. BW_eff = active RAM bytes x
+    measured t/s is the IMPLIED bandwidth, which underestimates true
+    BW_ram (the token time includes the VRAM-side term); when bw_vram_gbs
+    is given (explicit --bw-vram) the result is corrected via
+    1/BW_ram = 1/bw_implied - (vram/ram)/BW_vram. Without any BW_vram the
+    implied value is returned as-is — callers must not use it for
+    ceilings (see the cli's ceiling-skip rule).
+
+    Config notes: -ngl L+1; an all-CPU probe (-ngl 0) was tried and
+    rejected (CPU compute bottlenecks it, ~2.5x underestimate). ot_flags:
+    '-ot <stem>=CPU' pairs so the probe fits models whose resident floor
+    exceeds VRAM without them. nkvo: force KV to RAM when it would
+    overflow VRAM headroom (with the cli's RAM-thrash guard). One server
+    load per probe; warmup request discarded. Returns (bw_ram_gbs, info).
     """
     L = model["block_count"]
-    # -ot overrides for detected large global tensors (v2.3): without them
-    # the probe itself OOMs on models like Qwen4 whose always-resident
-    # floor exceeds VRAM (found via the user's 262k run: probe failed to
-    # allocate the KV cache because per_layer_token_embd stayed on GPU).
-    # nkvo: when the probe's KV cache does not fit VRAM headroom, force it
-    # to RAM with the explicit -nkvo flag (works on any engine, unlike
-    # auto-offload which cannot be probed). Found via the user's 262k run:
-    # with -ot applied the probe still OOMed on the KV alloc because their
-    # 1.1.1-dev engine does not auto-offload KV.
-    probe_flags = (["-ngl", str(model["block_count"] + 1), "-cmoe"]
-                   + list(ot_flags or [])
-                   + (["-nkvo"] if nkvo else []))
-    server = Server(engine_bin, model["path"], port=port, base_flags=base_flags,
-                    sampling=sampling)
-    try:
-        load_s = server.start(probe_flags, log_path)
-        server.complete(BENCH_PROMPT, n_predict=min(32, n_predict))  # warmup, discarded
-        resp = server.complete(BENCH_PROMPT, n_predict=n_predict)
-        t = parse_timings(resp)
-        tps = t["decode_tps"]
-        if not tps:
-            raise BenchError("calibration probe produced no decode t/s")
-        cand = {"ncmoe": L, "kv": kv_type}   # -cmoe: all layers' experts on CPU
-        # RAM-side active bytes must match the probe's KV placement so the
-        # bw estimate stays consistent with spill-candidate annotation.
-        active = active_bytes(model, cand, nkvo=nkvo, seq_len=n_predict)
-        bw_implied = active["ram"] * tps / 1e9
-        # r21 (review point 5, confirmed by k-sweep): the probe measures
-        # IMPLIED bandwidth (ram bytes / total token time), which
-        # underestimates true BW_ram because the token time also includes
-        # the VRAM-side term. Correct with the additive model:
-        #   1/BW_ram = 1/bw_implied - (vram/ram)/BW_vram
-        # (fitted on the dev machine: implied ~20.7 -> true ~28.5 GB/s).
-        bw = bw_implied
-        correction = "none (no BW_vram)"
-        if bw_vram_gbs and active.get("vram", 0) > 0 and active["ram"] > 0:
-            inv = 1.0 / bw_implied - (active["vram"] / active["ram"]) / bw_vram_gbs
-            if inv > 0:
-                bw = 1.0 / inv
-                correction = f"additive (BW_vram={bw_vram_gbs} GB/s)"
-            else:
-                correction = ("not applicable (BW_vram too low for the "
-                              "probe's vram/ram ratio); kept implied")
-        info = {"config": (f"experts-on-CPU (-ngl {L + 1} -cmoe)"
-                           + (" + KV-on-RAM (-nkvo)" if nkvo else "")),
-                "load_s": round(load_s, 1),
-                "decode_tps": round(tps, 2), "n_predict": n_predict,
-                "nkvo": nkvo,
-                "active_ram_bytes": round(active["ram"]),
-                "active_vram_bytes": round(active.get("vram", 0)),
-                "bw_ram_implied_gbs": round(bw_implied, 2),
-                "bw_ram_gbs": round(bw, 2),
-                "bw_correction": correction}
-        return bw, info
-    finally:
-        server.stop()
+    ot = list(ot_flags or [])
+    info: dict = {"n_predict": n_predict, "nkvo": nkvo}
+
+    # --- probe A: -cmoe (RAM-side dominant) ---
+    pa = _run_bw_probe(engine_bin, model, port, base_flags, kv_type,
+                       n_predict, log_path, ["-cmoe"], L, ot, nkvo, sampling)
+    t_a = 1.0 / pa["tps"]
+    r_a, v_a = pa["active"]["ram"] / 1e9, pa["active"].get("vram", 0) / 1e9
+    bw_implied = pa["active"]["ram"] * pa["tps"] / 1e9
+    info.update({"probe_a": {"config": f"-cmoe (-ngl {L + 1})"
+                                  + (" + -nkvo" if nkvo else ""),
+                             "decode_tps": round(pa["tps"], 2),
+                             "load_s": round(pa["load_s"], 1),
+                             "active_ram_bytes": round(pa["active"]["ram"]),
+                             "active_vram_bytes": round(pa["active"].get("vram", 0))},
+                "bw_ram_implied_gbs": round(bw_implied, 2)})
+
+    # --- probe B: lowest fitting k (VRAM-side dominant), optional ---
+    pb = None
+    k_b_used = None
+    tried = []
+    for k_b in (probe_b_ncmoe or []):
+        if k_b >= L:
+            continue
+        try:
+            pb = _run_bw_probe(engine_bin, model, port, base_flags, kv_type,
+                               n_predict,
+                               log_path.replace(".log", f"-b{k_b}.log"),
+                               ["-ncmoe", str(k_b)], k_b, ot, nkvo, sampling)
+            k_b_used = k_b
+            break
+        except BenchError as e:
+            tried.append(f"k={k_b}: {e}")
+    if pb is None and tried:
+        info["two_probe"] = ("probe B failed (" + "; ".join(tried)
+                             + "); single-probe fallback")
+    if pb is not None:
+        t_b = 1.0 / pb["tps"]
+        r_b = pb["active"]["ram"] / 1e9
+        v_b = pb["active"].get("vram", 0) / 1e9
+        det = r_a * v_b - r_b * v_a
+        scale = abs(r_a * v_b) + abs(r_b * v_a)
+        info["probe_b"] = {"config": f"-ncmoe {k_b_used}",
+                           "decode_tps": round(pb["tps"], 2),
+                           "load_s": round(pb["load_s"], 1),
+                           "active_ram_bytes": round(pb["active"]["ram"]),
+                           "active_vram_bytes": round(pb["active"].get("vram", 0))}
+        if abs(det) < 0.05 * scale:
+            info["two_probe"] = (f"ill-conditioned (det {det:.4f} vs scale "
+                                 f"{scale:.4f}); single-probe fallback")
+        else:
+            inv_x = (t_a * v_b - t_b * v_a) / det   # 1/BW_ram
+            inv_y = (r_a * t_b - r_b * t_a) / det   # 1/BW_vram
+            x = 1.0 / inv_x if inv_x > 0 else None
+            y = 1.0 / inv_y if inv_y > 0 else None
+            if x and y and 3 <= x <= 200 and 10 <= y <= 3000:
+                info["two_probe"] = "solved"
+                info["bw_vram_gbs_measured"] = round(y, 2)
+                info["bw_ram_gbs"] = round(x, 2)
+                info["bw_correction"] = "two-probe solve"
+                return x, info
+            info["two_probe"] = (f"implausible solve (BW_ram={x}, "
+                                 f"BW_vram={y}); single-probe fallback")
+
+    # --- single-probe path (r21) ---
+    bw = bw_implied
+    correction = "none (no BW_vram)"
+    if bw_vram_gbs and v_a > 0 and r_a > 0:
+        inv = 1.0 / bw_implied - (v_a / r_a) / bw_vram_gbs
+        if inv > 0:
+            bw = 1.0 / inv
+            correction = f"additive (BW_vram={bw_vram_gbs} GB/s)"
+        else:
+            correction = ("not applicable (BW_vram too low for the "
+                          "probe's vram/ram ratio); kept implied")
+    info.update({"config": (f"experts-on-CPU (-ngl {L + 1} -cmoe)"
+                            + (" + KV-on-RAM (-nkvo)" if nkvo else "")),
+                 "load_s": round(pa["load_s"], 1),
+                 "decode_tps": round(pa["tps"], 2),
+                 "active_ram_bytes": round(pa["active"]["ram"]),
+                 "active_vram_bytes": round(pa["active"].get("vram", 0)),
+                 "bw_ram_gbs": round(bw, 2),
+                 "bw_correction": correction})
+    return bw, info
 
 
 def _probe_kv_overflows(candidates: list[dict], model: dict, ctx: int,
@@ -413,7 +489,8 @@ def _ram_total_bytes() -> int | None:
 def _preflight_vram(engine_bin: str, model: dict, port: int,
                     base_flags: list[str], candidate: dict,
                     log_path: str, gpu_index: int = 0,
-                    sampling: dict | None = None) -> dict:
+                    sampling: dict | None = None,
+                    warmup_prompt: str | None = None) -> dict:
     """Load one fitting candidate; measure actual VRAM (r18, r19, r20).
 
     The analytic budget folds the compute buffer into margin_mb, but the
@@ -442,6 +519,14 @@ def _preflight_vram(engine_bin: str, model: dict, port: int,
     SECOND request, not at load), so a reading 1 s after /health
     underestimates.
 
+    r22 (review round 3 item 2): the warmup completion must FILL the
+    batch — CUDA's large-batch working memory only appears when a prompt
+    fills a batch, so a ~30-token prompt never triggers it at ub=4096
+    and a later long-prefill probe can still OOM after the pre-flight
+    passed. warmup_prompt is the prefill file's text when given,
+    otherwise a generated prompt of at least max(ub) tokens (the
+    caller passes it).
+
     Returns a dict recorded in the run header; load failures degrade to a
     warning (the bench records OOMs honestly per candidate anyway).
     """
@@ -458,9 +543,10 @@ def _preflight_vram(engine_bin: str, model: dict, port: int,
                     sampling=sampling)
     try:
         server.start(candidate["flags"], log_path)
-        # r20: measure after one warmup completion — VRAM grows during
-        # inference (CUDA working memory), not just at load.
-        server.complete(BENCH_PROMPT, n_predict=32)
+        # r20/r22: measure after one warmup completion — VRAM grows
+        # during inference (CUDA working memory), not just at load; the
+        # warmup prompt must fill the batch (r22 item 2).
+        server.complete(warmup_prompt or BENCH_PROMPT, n_predict=32)
         used = 0
         for _ in range(3):  # peak of several samples, not a single reading
             used = max(used, _detect_vram_mb(gpu_index)[1])
@@ -602,22 +688,16 @@ def main(argv=None) -> int:
     # RAM bandwidth source: forced probe > explicit flag > auto probe > none.
     # --calibrate-bandwidth is tri-state: True=force, False=off, None=auto
     # (probe only when benchmarking and no bandwidth source is known).
-    # Ceiling prediction (v1): needs a bandwidth source. VRAM defaults to
-    # the hwprobe primary-GPU estimate when available; RAM comes from the
-    # calibration probe or --bw-ram (hwprobe reports no RAM bandwidth
-    # here). Resolved BEFORE calibration (r21): the probe's additive
-    # correction needs BW_vram.
-    bw_vram = args.bw_vram
-    bw_vram_source = "flag" if bw_vram is not None else None
-    if bw_vram is None:
-        gpus = (machine.get("hwprobe") or {}).get("gpus") or []
-        primary = next((g for g in gpus if g.get("primary")), gpus[0] if gpus else None)
-        if primary and primary.get("bandwidth_gb_s"):
-            bw_vram = primary["bandwidth_gb_s"]
-            bw_vram_source = "hwprobe"
+    # Bandwidth resolution (r22, review round 3 item 1): the explicit
+    # --bw-vram flag is resolved up front (the single-probe correction
+    # needs it); the hwprobe PEAK fallback is resolved AFTER calibration
+    # and is never used for ceilings (skip rule below) — a peak BW_vram
+    # with the additive model overestimates low-ncmoe ceilings.
+    bw_vram_flag = args.bw_vram
     bw_ram = args.bw_ram
     bw_ram_source = "flag" if bw_ram is not None else None
     calibration = None
+    ceiling_skip_reason = None
     calibrate = args.calibrate_bandwidth
     should_calibrate = (calibrate is True) or (calibrate is None and bw_ram is None)
     if should_calibrate:
@@ -657,8 +737,15 @@ def main(argv=None) -> int:
             if probe_nkvo:
                 print("moe-pick: probe KV exceeds VRAM headroom -> probing "
                       "with -nkvo (KV in RAM)", file=sys.stderr)
-            print("moe-pick: calibrating RAM bandwidth (experts-on-CPU probe)...",
-                  file=sys.stderr)
+            # Probe B candidates (r22): the lowest fitting off-variant k
+            # values (VRAM-side dominant), tried in order until one loads
+            # — the lowest analytic-fitting k can OOM at load at long ctx.
+            probe_b_ks = sorted({c["ncmoe"] for c in candidates
+                                 if c["fits"] and c.get("spec") in (None, "off")
+                                 and c["ncmoe"] < model["block_count"]})[:3]
+            print("moe-pick: calibrating bandwidths (two-probe: -cmoe"
+                  + (f" + -ncmoe k in {probe_b_ks}" if probe_b_ks else "")
+                  + ")...", file=sys.stderr)
             try:
                 bw_ram, calibration = calibrate_bw_ram(
                     engine_bin, model, args.port,
@@ -666,7 +753,8 @@ def main(argv=None) -> int:
                     kv_grid[0], n_predict,
                     os.path.join(logs_dir, "calibration.log"),
                     ot_flags=ot_probe_flags, nkvo=probe_nkvo,
-                    sampling=sampling, bw_vram_gbs=bw_vram)
+                    sampling=sampling, bw_vram_gbs=bw_vram_flag,
+                    probe_b_ncmoe=probe_b_ks)
             except BenchError as e:
                 # A failed probe must not kill the run: continue without
                 # ceiling data (same degrade-don't-guess philosophy as the
@@ -676,15 +764,55 @@ def main(argv=None) -> int:
             else:
                 bw_ram_source = ("calibration" if calibrate is True
                                  else "auto-calibration")
-                print(f"moe-pick: calibrated BW_ram = {bw_ram:.1f} GB/s "
-                      f"(probe {calibration.get('decode_tps')} t/s"
-                      + (f", implied {calibration['bw_ram_implied_gbs']} GB/s, "
-                         f"{calibration['bw_correction']}"
-                         if "bw_ram_implied_gbs" in calibration else "")
-                      + ")", file=sys.stderr)
+                pa = calibration.get("probe_a", {})
+                msg = (f"moe-pick: calibrated BW_ram = {bw_ram:.1f} GB/s "
+                       f"(probe A {pa.get('decode_tps')} t/s")
+                if calibration.get("two_probe") == "solved":
+                    msg += (f", probe B {calibration.get('probe_b', {}).get('decode_tps')}"
+                            f" t/s -> measured BW_vram = "
+                            f"{calibration['bw_vram_gbs_measured']} GB/s")
+                elif "bw_ram_implied_gbs" in calibration:
+                    msg += (f", implied {calibration['bw_ram_implied_gbs']} GB/s, "
+                            f"{calibration.get('bw_correction')}")
+                print(msg + ")", file=sys.stderr)
+
+    # --- final BW_vram resolution + ceiling skip rule (r22) ---
+    bw_vram = bw_vram_flag
+    bw_vram_source = "flag" if bw_vram_flag is not None else None
+    if bw_vram is None and calibration is not None \
+            and calibration.get("bw_vram_gbs_measured") is not None:
+        bw_vram = calibration["bw_vram_gbs_measured"]
+        bw_vram_source = "calibration"
+    if bw_vram is None:
+        gpus = (machine.get("hwprobe") or {}).get("gpus") or []
+        primary = next((g for g in gpus if g.get("primary")), gpus[0] if gpus else None)
+        if primary and primary.get("bandwidth_gb_s"):
+            # r22 review item 1: hwprobe reports PEAK bandwidth. With the
+            # additive ceiling model a peak BW_vram makes low-ncmoe
+            # ceilings too high (the errors cancel only near the
+            # calibration point). Skip the ceiling and say why instead of
+            # showing a misleading one.
+            bw_vram_source = "hwprobe-peak"
+            ceiling_skip_reason = (
+                f"BW_vram only available as the hwprobe peak estimate "
+                f"({primary['bandwidth_gb_s']} GB/s); with the additive "
+                f"ceiling model that overestimates low-ncmoe ceilings. "
+                f"Pass --bw-vram <effective GB/s> or enable calibration "
+                f"(two-probe measures it)")
+    if (ceiling_skip_reason is None and bw_ram is not None
+            and bw_ram_source in ("calibration", "auto-calibration")
+            and calibration is not None
+            and calibration.get("two_probe") != "solved"
+            and not str(calibration.get("bw_correction", "")).startswith("additive")):
+        ceiling_skip_reason = ("BW_ram is the probe's uncorrected implied "
+                               "value; pass --bw-vram or enable two-probe "
+                               "calibration")
+    if ceiling_skip_reason:
+        print(f"moe-pick: ceiling annotations skipped: {ceiling_skip_reason}",
+              file=sys.stderr)
 
     ceiling_seq_len = args.ceiling_seq_len or n_predict
-    if bw_ram is not None or bw_vram is not None:
+    if ceiling_skip_reason is None and (bw_ram is not None or bw_vram is not None):
         candidates = [annotate_candidate(
             model, c,
             nkvo=args.nkvo or c.get("kv_location") == "ram-spill",
@@ -719,6 +847,7 @@ def main(argv=None) -> int:
                   "page_cache_warm_s": (round(warm_s, 1) if warm_s is not None else None),
                   "bw_ram_gbs": bw_ram, "bw_ram_source": bw_ram_source,
                   "bw_vram_gbs": bw_vram, "bw_vram_source": bw_vram_source,
+                  "ceiling_skip_reason": ceiling_skip_reason,
                   "ceiling_seq_len": ceiling_seq_len,
                   "calibration": calibration,
                   "prune_by_ceiling": args.prune_by_ceiling,
@@ -733,6 +862,19 @@ def main(argv=None) -> int:
     # 4 total); candidates that OOM at load are demoted with the measured
     # error; the first successful load of a variant yields its overhead,
     # applied conservatively to that variant's remaining fitting candidates.
+    # Prefill probe text (moved before pre-flight, r22 item 2: the
+    # pre-flight warmup uses it to fill the batch)
+    prefill_prompt = None
+    if args.prefill_file:
+        with open(args.prefill_file, encoding="utf-8") as f:
+            prefill_prompt = f.read()
+    # Pre-flight warmup prompt (r22 item 2): the prefill text when given,
+    # otherwise BENCH_PROMPT repeated to at least max(ub) tokens
+    # (~4 chars/token) so the warmup completion fills the largest batch
+    # and CUDA's large-batch working memory is actually allocated.
+    max_ub = max(ub_grid)
+    warmup_prompt = prefill_prompt or (BENCH_PROMPT * (max_ub // 40 + 2))
+
     preflight = None
     if not args.fit_only and not args.no_preflight \
             and any(c["fits"] for c in candidates):
@@ -769,7 +911,7 @@ def main(argv=None) -> int:
                 pf = _preflight_vram(
                     engine_bin, model, args.port, pf_base, worst,
                     os.path.join(logs_dir, f"preflight-{worst['id']}.log"),
-                    sampling=sampling)
+                    sampling=sampling, warmup_prompt=warmup_prompt)
                 attempts.append(pf)
                 if pf["load_ok"]:
                     overhead_by_variant[variant] = pf["overhead_mb"]
@@ -825,10 +967,6 @@ def main(argv=None) -> int:
     if not args.fit_only and feasible:
         if args.limit is not None:
             feasible = feasible[: args.limit]
-        prefill_prompt = None
-        if args.prefill_file:
-            with open(args.prefill_file, encoding="utf-8") as f:
-                prefill_prompt = f.read()
         base_flags = (["-c", str(args.ctx), "-np", "1"] + batch_flags
                       + (["-nkvo"] if args.nkvo else []) + extra_flags)
         by_id = {c["id"]: c for c in candidates}

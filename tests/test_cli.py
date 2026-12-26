@@ -348,24 +348,38 @@ class TestCliFitOnly(unittest.TestCase):
 
 
     def test_calibrate_bandwidth_probe(self):
+        # r22: two-probe calibration — probe A (-cmoe) + probe B (lowest
+        # fitting k) solve BOTH bandwidths from measurements
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         argv = ["--model", "/fake/model.gguf", "--vram-cap", "100000",
                 "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
                 "--out-dir", tmp.name, "--limit", "1", "--rounds", "1",
                 "--runs", "1", "--cooldown", "0", "--calibrate-bandwidth"]
-        probe_resp = {"timings": {"prompt_per_second": 100.0,
-                                  "predicted_per_second": 5.0,
-                                  "predicted_ms": 1000.0, "prompt_ms": 10.0}}
+        def resp(tps):
+            return {"timings": {"prompt_per_second": 100.0,
+                                "predicted_per_second": tps,
+                                "predicted_ms": 1000.0, "prompt_ms": 10.0}}
         record = {"kind": "measure", "candidate_id": 1, "order": None,
                   "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
                   "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
                   "clock_avg_mhz": 1000.0, "throttle": False, "error": None}
         mock_server = mock.Mock()
         mock_server.start.return_value = 1.0
-        mock_server.complete.side_effect = [probe_resp, probe_resp]  # warmup + measure
-        with mock.patch.object(cli, "load_model",
-                               return_value=_synthetic_model()), \
+        model = _synthetic_model()
+        # mock tps derived from chosen true bandwidths (X=20, Y=150 GB/s)
+        # so the two-probe solve must recover them
+        from moe_pick.ceiling import active_bytes
+        X_TRUE, Y_TRUE = 20.0, 150.0
+        L = model["block_count"]
+        aA = active_bytes(model, {"ncmoe": L, "kv": "q8_0"}, seq_len=64)
+        aB = active_bytes(model, {"ncmoe": 0, "kv": "q8_0"}, seq_len=64)
+        tpsA = 1.0 / (aA["ram"] / (X_TRUE * 1e9) + aA["vram"] / (Y_TRUE * 1e9))
+        tpsB = 1.0 / (aB["ram"] / (X_TRUE * 1e9) + aB["vram"] / (Y_TRUE * 1e9))
+        # probe A warmup+measure, probe B warmup+measure
+        mock_server.complete.side_effect = [resp(tpsA), resp(tpsA),
+                                            resp(tpsB), resp(tpsB)]
+        with mock.patch.object(cli, "load_model", return_value=model), \
              mock.patch.object(cli, "_engine_commit", return_value="abc123"), \
              mock.patch.object(cli, "_engine_version", return_value="v-test"), \
              mock.patch.object(cli, "_machine_snapshot", return_value=None), \
@@ -375,19 +389,29 @@ class TestCliFitOnly(unittest.TestCase):
              mock.patch.object(cli, "run_candidate", return_value=[dict(record)]):
             rc = cli.main(argv)
         self.assertEqual(rc, 0)
-        # probe used the experts-on-CPU config (matches candidate regime)
-        probe_flags = mock_server.start.call_args_list[0][0][0]
-        self.assertIn("-cmoe", probe_flags)
-        self.assertIn("-ngl", probe_flags)
-        self.assertNotIn("-nkvo", probe_flags)
+        # probe A used the experts-on-CPU config; probe B ran at the
+        # lowest fitting k (k=0 for the synthetic model under cap 100000)
+        starts = mock_server.start.call_args_list
+        self.assertIn("-cmoe", starts[0][0][0])
+        self.assertIn("-ngl", starts[0][0][0])
+        self.assertNotIn("-nkvo", starts[0][0][0])
+        self.assertEqual(len(starts), 2)
+        self.assertIn("-ncmoe", starts[1][0][0])
         with open(os.path.join(tmp.name, "results.jsonl")) as f:
-            records = [json.loads(line) for line in f if line.strip()]
+            records = [json.loads(l) for l in f if l.strip()]
         header = records[0]
         cal = header["bench"]["calibration"]
-        self.assertEqual(cal["decode_tps"], 5.0)
+        self.assertEqual(cal["two_probe"], "solved")
+        self.assertAlmostEqual(cal["probe_a"]["decode_tps"], round(tpsA, 2),
+                               places=2)
+        self.assertAlmostEqual(cal["probe_b"]["decode_tps"], round(tpsB, 2),
+                               places=2)
         self.assertEqual(header["bench"]["bw_ram_source"], "calibration")
-        self.assertAlmostEqual(header["bench"]["bw_ram_gbs"],
-                               cal["active_ram_bytes"] * 5.0 / 1e9, places=6)
+        self.assertEqual(header["bench"]["bw_vram_source"], "calibration")
+        # the solve must recover the true bandwidths the mock tps came from
+        self.assertAlmostEqual(header["bench"]["bw_ram_gbs"], X_TRUE, places=1)
+        self.assertAlmostEqual(header["bench"]["bw_vram_gbs"], Y_TRUE, places=1)
+        self.assertAlmostEqual(cal["bw_vram_gbs_measured"], Y_TRUE, places=1)
         cands = [r for r in records if r["kind"] == "candidate"]
         k4 = next(c for c in cands if c["ncmoe"] == 4)
         self.assertIsNotNone(k4["ceiling_tps"])
@@ -1092,7 +1116,7 @@ class TestCliFitOnly(unittest.TestCase):
         # (166-193 MiB) are demoted with 3000 but would survive with 2000 —
         # so the fit decisions prove each variant got its own overhead.
         def fake_pf(engine_bin, model, port, base_flags, candidate, log_path,
-                    sampling=None):
+                    sampling=None, warmup_prompt=None):
             ov = 2000 if candidate["spec"] == "off" else 3000
             return {"candidate_id": candidate["id"], "load_ok": True,
                     "measured_vram_mb": 7000, "baseline_vram_mb": 19,
@@ -1142,7 +1166,7 @@ class TestCliFitOnly(unittest.TestCase):
         # for ub=4096 candidates)
         probed = []
         def fake_pf(engine_bin, model, port, base_flags, candidate, log_path,
-                    sampling=None):
+                    sampling=None, warmup_prompt=None):
             probed.append((candidate["spec"], candidate["ub"],
                            candidate["ncmoe"]))
             return {"candidate_id": candidate["id"], "load_ok": True,
@@ -1280,3 +1304,190 @@ class TestCalibrationCorrection(unittest.TestCase):
         implied = info["active_ram_bytes"] * 5.0 / 1e9
         self.assertAlmostEqual(bw, implied, places=9)
         self.assertIn("not applicable", info["bw_correction"])
+
+
+class TestCeilingSkipRule(unittest.TestCase):
+    """r22 (review round 3 item 1): ceilings are skipped with an explicit
+    reason when BW_vram would come from the hwprobe PEAK estimate, or when
+    BW_ram is the probe's uncorrected implied value."""
+
+    def _run(self, extra_args, machine=None, calibrate_mock=None,
+             bench=False):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "8192",
+                "--ctx", "4096", "--ub", "1024", "--kv", "q8_0",
+                "--out-dir", tmp.name]
+        if not bench:
+            argv.append("--fit-only")
+        argv += extra_args
+        patches = [mock.patch.object(cli, "load_model",
+                                     return_value=_synthetic_model()),
+                   mock.patch.object(cli, "_engine_commit", return_value="abc"),
+                   mock.patch.object(cli, "_engine_version", return_value="v"),
+                   mock.patch.object(cli, "_machine_snapshot",
+                                     return_value=machine)]
+        if bench:
+            record = {"kind": "measure", "candidate_id": 1, "order": None,
+                      "phase": "run", "run": 1, "ttft_ms": 1.0,
+                      "decode_tps": 2.0, "prefill_tps": 3.0, "load_s": None,
+                      "vram_peak_mb": 100, "clock_avg_mhz": 1000.0,
+                      "throttle": False, "error": None}
+            patches += [mock.patch.object(cli, "Server"),
+                        mock.patch.object(cli, "ClockSampler"),
+                        mock.patch.object(cli, "warm_page_cache",
+                                          return_value=1.0),
+                        mock.patch.object(cli, "run_candidate",
+                                          return_value=[dict(record)])]
+            argv += ["--limit", "1", "--runs", "1", "--rounds", "1",
+                     "--cooldown", "0", "--no-warm"]
+        if calibrate_mock is not None:
+            patches.append(mock.patch.object(cli, "calibrate_bw_ram",
+                                             **calibrate_mock))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        import io
+        from contextlib import redirect_stderr
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = cli.main(argv)
+        return rc, tmp.name, err.getvalue()
+
+    def test_hwprobe_peak_skips_ceiling_with_reason(self):
+        machine = {"hwprobe": {"gpus": [{"primary": True,
+                                         "bandwidth_gb_s": 300.0}]}}
+        rc, out_dir, err = self._run(["--no-calibrate-bandwidth"],
+                                     machine=machine)
+        self.assertEqual(rc, 0)
+        self.assertIn("ceiling annotations skipped", err)
+        self.assertIn("hwprobe peak", err)
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            records = [json.loads(l) for l in f if l.strip()]
+        header = records[0]
+        self.assertEqual(header["bench"]["bw_vram_source"], "hwprobe-peak")
+        self.assertIn("hwprobe peak", header["bench"]["ceiling_skip_reason"])
+        cands = [r for r in records if r["kind"] == "candidate"]
+        self.assertTrue(all(c.get("ceiling_tps") is None for c in cands))
+
+    def test_explicit_bw_vram_overrides_skip(self):
+        machine = {"hwprobe": {"gpus": [{"primary": True,
+                                         "bandwidth_gb_s": 300.0}]}}
+        rc, out_dir, err = self._run(["--no-calibrate-bandwidth",
+                                      "--bw-ram", "18", "--bw-vram", "150"],
+                                     machine=machine)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("ceiling annotations skipped", err)
+        with open(os.path.join(out_dir, "results.jsonl")) as f:
+            records = [json.loads(l) for l in f if l.strip()]
+        header = records[0]
+        self.assertEqual(header["bench"]["bw_vram_source"], "flag")
+        self.assertIsNone(header["bench"]["ceiling_skip_reason"])
+        cands = [r for r in records if r["kind"] == "candidate"]
+        self.assertTrue(any(c.get("ceiling_tps") for c in cands))
+
+    def test_uncorrected_implied_bw_ram_skips_ceiling(self):
+        # mocked calibration returns the OLD info shape (no two_probe, no
+        # additive correction) -> implied BW_ram -> skip
+        fake = (18.0, {"decode_tps": 30.0, "bw_ram_gbs": 18.0})
+        rc, out_dir, err = self._run(
+            [], calibrate_mock={"return_value": fake}, bench=True)
+        self.assertEqual(rc, 0)
+        self.assertIn("ceiling annotations skipped", err)
+        self.assertIn("uncorrected implied", err)
+
+
+class TestTwoProbeFallback(unittest.TestCase):
+    """r22: probe B load failure falls back to the single-probe path."""
+
+    def test_probe_b_failure_falls_back(self):
+        from moe_pick.bench import BenchError
+        model = _synthetic_model()
+        mock_server = mock.Mock()
+        mock_server.start.side_effect = [1.0, BenchError("OOM at load"),
+                                         BenchError("OOM again")]
+        resp = {"timings": {"predicted_per_second": 5.0}}
+        mock_server.complete.side_effect = [resp, resp]
+        with mock.patch.object(cli, "Server", return_value=mock_server):
+            bw, info = cli.calibrate_bw_ram(
+                "/fake/bin", model, 8181, ["-c", "4096"], "q8_0", 64,
+                "/tmp/x.log", probe_b_ncmoe=[0, 1])
+        self.assertIn("probe B failed", info["two_probe"])
+        self.assertIn("single-probe fallback", info["two_probe"])
+        implied = info["active_ram_bytes"] * 5.0 / 1e9
+        self.assertAlmostEqual(bw, implied, places=9)  # no BW_vram -> implied
+        self.assertEqual(info["bw_correction"], "none (no BW_vram)")
+
+    def test_probe_b_tries_next_k_after_failure(self):
+        from moe_pick.bench import BenchError
+        model = _synthetic_model()
+        mock_server = mock.Mock()
+        # probe A ok; probe B k=0 OOMs; probe B k=1 loads
+        mock_server.start.side_effect = [1.0, BenchError("OOM"), 1.0]
+        resp = {"timings": {"predicted_per_second": 5.0}}
+        mock_server.complete.side_effect = [resp, resp, resp, resp]
+        with mock.patch.object(cli, "Server", return_value=mock_server):
+            bw, info = cli.calibrate_bw_ram(
+                "/fake/bin", model, 8181, ["-c", "4096"], "q8_0", 64,
+                "/tmp/x.log", probe_b_ncmoe=[0, 1])
+        # k=1 loaded -> solve attempted (may be implausible for the mock
+        # tps, but probe_b must record k=1, not k=0)
+        self.assertEqual(info.get("probe_b", {}).get("config"), "-ncmoe 1")
+
+
+class TestPreflightWarmupPrompt(unittest.TestCase):
+    """r22 (review round 3 item 2): the pre-flight warmup completion must
+    fill the largest batch — a ~30-token prompt never triggers CUDA's
+    large-batch working memory at ub=4096."""
+
+    def _capture(self, extra_args):
+        captured = []
+        def fake_pf(engine_bin, model, port, base_flags, candidate, log_path,
+                    sampling=None, warmup_prompt=None):
+            captured.append(warmup_prompt)
+            return {"candidate_id": candidate["id"], "load_ok": True,
+                    "measured_vram_mb": 100, "baseline_vram_mb": 19,
+                    "overhead_mb": 0, "error": None}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "8192",
+                "--ctx", "4096", "--kv", "q8_0", "--out-dir", tmp.name,
+                "--limit", "1", "--runs", "1", "--rounds", "1",
+                "--cooldown", "0", "--no-warm", "--no-calibrate-bandwidth",
+                ] + extra_args
+        record = {"kind": "measure", "candidate_id": 1, "order": None,
+                  "phase": "run", "run": 1, "ttft_ms": 1.0, "decode_tps": 2.0,
+                  "prefill_tps": 3.0, "load_s": None, "vram_peak_mb": 100,
+                  "clock_avg_mhz": 1000.0, "throttle": False, "error": None}
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc"), \
+             mock.patch.object(cli, "_engine_version", return_value="v"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             mock.patch.object(cli, "_preflight_vram", side_effect=fake_pf), \
+             mock.patch.object(cli, "Server"), \
+             mock.patch.object(cli, "ClockSampler"), \
+             mock.patch.object(cli, "warm_page_cache", return_value=1.0), \
+             mock.patch.object(cli, "run_candidate",
+                               return_value=[dict(record)]):
+            rc = cli.main(argv)
+        self.assertEqual(rc, 0)
+        return captured
+
+    def test_warmup_prompt_fills_max_ub(self):
+        captured = self._capture(["--ub", "1024 4096"])
+        self.assertTrue(captured)
+        prompt = captured[0]
+        self.assertIsNotNone(prompt)
+        # ~4 chars/token: >= max_ub tokens means >= ~4*max_ub chars;
+        # assert conservatively at 3x to allow tokenizer variance
+        self.assertGreaterEqual(len(prompt), 4096 * 3)
+
+    def test_warmup_prompt_uses_prefill_file(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt",
+                                         delete=False) as f:
+            f.write("PREFILL TEXT MARKER " * 100)
+            path = f.name
+        self.addCleanup(os.unlink, path)
+        captured = self._capture(["--ub", "2048", "--prefill-file", path])
+        self.assertEqual(captured[0], "PREFILL TEXT MARKER " * 100)
