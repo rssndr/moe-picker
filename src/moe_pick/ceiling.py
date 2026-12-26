@@ -98,22 +98,37 @@ def active_bytes(model: dict, candidate: dict, *, nkvo: bool = False,
 
 def ceiling_tps(active: dict, *, bw_ram_gbs: float | None = None,
                 bw_vram_gbs: float | None = None) -> dict:
-    """Ceiling t/s = min over available bandwidth bounds (BW / active bytes).
+    """Ceiling t/s from the ADDITIVE bandwidth model (r21):
 
-    bw_*_gbs are decimal GB/s. Returns {"ceiling_tps", "basis", "binding"};
-    ceiling_tps is None when no bandwidth data is available for the
-    binding side.
+        t_token = ram_bytes / BW_ram + vram_bytes / BW_vram
+        ceiling = 1 / t_token
+
+    Each decode token reads BOTH sides' active bytes, so the times add;
+    the old min(BW/bytes) model ignored the non-binding side and was
+    measured too optimistic at low ncmoe (external review point 5,
+    k-sweep on Sage @32k q8_0, two passes x k in {30,34,38,41}: min
+    model RMS rel err 5.4% vs additive 1.6%; implied_BW = ram x tps
+    rises 18.1 -> 21.3 GB/s from k=30 to k=-cmoe, reproduced in both
+    pass orders, so it is a config effect, not page-cache warming).
+
+    bw_*_gbs are decimal GB/s. BW_vram is an EFFECTIVE bandwidth: it
+    absorbs GPU-side compute time for GPU-resident layers, so it sits
+    below peak VRAM bandwidth (fitted ~140 GB/s on the dev machine vs
+    ~300 peak). Returns {"ceiling_tps", "basis", "binding"};
+    ceiling_tps is None when no bandwidth data is available. "binding"
+    names the larger time term.
     """
-    bounds = []
-    if bw_ram_gbs and active.get("ram", 0) > 0:
-        bounds.append((bw_ram_gbs * 1e9 / active["ram"], "ram-bandwidth"))
-    if bw_vram_gbs and active.get("vram", 0) > 0:
-        bounds.append((bw_vram_gbs * 1e9 / active["vram"], "vram-bandwidth"))
-    if not bounds:
+    t_ram = (active.get("ram", 0) / (bw_ram_gbs * 1e9)
+             if bw_ram_gbs and active.get("ram", 0) > 0 else None)
+    t_vram = (active.get("vram", 0) / (bw_vram_gbs * 1e9)
+              if bw_vram_gbs and active.get("vram", 0) > 0 else None)
+    if t_ram is None and t_vram is None:
         return {"ceiling_tps": None, "basis": "no-bandwidth-data", "binding": None}
-    tps, basis = min(bounds)
-    return {"ceiling_tps": tps, "basis": basis,
-            "binding": "ram" if basis == "ram-bandwidth" else "vram"}
+    # missing side contributes 0 (no data -> no bound from that side)
+    t = (t_ram or 0.0) + (t_vram or 0.0)
+    binding = ("ram" if (t_ram or 0) >= (t_vram or 0) else "vram")
+    basis = "additive-bandwidth"
+    return {"ceiling_tps": 1.0 / t, "basis": basis, "binding": binding}
 
 
 def annotate_candidate(model: dict, candidate: dict, *, nkvo: bool = False,

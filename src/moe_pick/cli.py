@@ -147,7 +147,8 @@ def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[s
                      kv_type: str, n_predict: int, log_path: str,
                      ot_flags: list[str] | None = None,
                      nkvo: bool = False,
-                     sampling: dict | None = None) -> tuple[float, dict]:
+                     sampling: dict | None = None,
+                     bw_vram_gbs: float | None = None) -> tuple[float, dict]:
     """Active probe: measure effective RAM bandwidth for expert reads.
 
     Config: -ngl L+1 -cmoe → routed experts on CPU (RAM), everything else
@@ -155,8 +156,13 @@ def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[s
     candidate regime where RAM expert reads bind. An all-CPU probe
     (-ngl 0) was tried and rejected: it makes CPU *compute* the bottleneck
     and underestimates bandwidth ~2.5× (measured 7.4 vs curve-implied 18).
-    BW_eff = active RAM expert bytes × measured t/s. One extra server load;
-    warmup request discarded. ot_flags: '-ot <stem>=CPU' pairs for detected
+    BW_eff = active RAM expert bytes × measured t/s — the IMPLIED
+    bandwidth. r21: since the ceiling model is additive (r21 k-sweep),
+    the implied value underestimates true BW_ram (the token time includes
+    the VRAM-side term); when bw_vram_gbs is given the result is
+    corrected via 1/BW_ram = 1/bw_implied - (vram/ram)/BW_vram, and the
+    info dict records both (bw_ram_implied_gbs, bw_ram_gbs,
+    bw_correction). One extra server load; warmup request discarded. ot_flags: '-ot <stem>=CPU' pairs for detected
     large global tensors, so the probe fits models whose resident floor
     exceeds VRAM without them. Returns (bw_gbs, info dict).
     """
@@ -187,13 +193,33 @@ def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[s
         # RAM-side active bytes must match the probe's KV placement so the
         # bw estimate stays consistent with spill-candidate annotation.
         active = active_bytes(model, cand, nkvo=nkvo, seq_len=n_predict)
-        bw = active["ram"] * tps / 1e9
+        bw_implied = active["ram"] * tps / 1e9
+        # r21 (review point 5, confirmed by k-sweep): the probe measures
+        # IMPLIED bandwidth (ram bytes / total token time), which
+        # underestimates true BW_ram because the token time also includes
+        # the VRAM-side term. Correct with the additive model:
+        #   1/BW_ram = 1/bw_implied - (vram/ram)/BW_vram
+        # (fitted on the dev machine: implied ~20.7 -> true ~28.5 GB/s).
+        bw = bw_implied
+        correction = "none (no BW_vram)"
+        if bw_vram_gbs and active.get("vram", 0) > 0 and active["ram"] > 0:
+            inv = 1.0 / bw_implied - (active["vram"] / active["ram"]) / bw_vram_gbs
+            if inv > 0:
+                bw = 1.0 / inv
+                correction = f"additive (BW_vram={bw_vram_gbs} GB/s)"
+            else:
+                correction = ("not applicable (BW_vram too low for the "
+                              "probe's vram/ram ratio); kept implied")
         info = {"config": (f"experts-on-CPU (-ngl {L + 1} -cmoe)"
                            + (" + KV-on-RAM (-nkvo)" if nkvo else "")),
                 "load_s": round(load_s, 1),
                 "decode_tps": round(tps, 2), "n_predict": n_predict,
                 "nkvo": nkvo,
-                "active_ram_bytes": round(active["ram"]), "bw_ram_gbs": round(bw, 2)}
+                "active_ram_bytes": round(active["ram"]),
+                "active_vram_bytes": round(active.get("vram", 0)),
+                "bw_ram_implied_gbs": round(bw_implied, 2),
+                "bw_ram_gbs": round(bw, 2),
+                "bw_correction": correction}
         return bw, info
     finally:
         server.stop()
@@ -312,7 +338,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "hwprobe does not report RAM bandwidth on this machine)")
     p.add_argument("--bw-vram", type=float, default=None, metavar="GB/S",
                    help="effective VRAM bandwidth for ceiling prediction "
-                        "(default: hwprobe GPU estimate if available)")
+                        "(default: hwprobe GPU estimate if available). With "
+                        "the additive ceiling model (r21) this should be the "
+                        "EFFECTIVE bandwidth, which absorbs GPU-side compute "
+                        "and sits below peak (fitted ~140 GB/s vs ~300 peak "
+                        "on the dev machine) — pass it explicitly for "
+                        "accurate low-ncmoe ceilings")
     p.add_argument("--ceiling-seq-len", type=int, default=None,
                    help="sequence length proxy for the KV-read ceiling cost "
                         "(default: --n-predict)")
@@ -571,6 +602,19 @@ def main(argv=None) -> int:
     # RAM bandwidth source: forced probe > explicit flag > auto probe > none.
     # --calibrate-bandwidth is tri-state: True=force, False=off, None=auto
     # (probe only when benchmarking and no bandwidth source is known).
+    # Ceiling prediction (v1): needs a bandwidth source. VRAM defaults to
+    # the hwprobe primary-GPU estimate when available; RAM comes from the
+    # calibration probe or --bw-ram (hwprobe reports no RAM bandwidth
+    # here). Resolved BEFORE calibration (r21): the probe's additive
+    # correction needs BW_vram.
+    bw_vram = args.bw_vram
+    bw_vram_source = "flag" if bw_vram is not None else None
+    if bw_vram is None:
+        gpus = (machine.get("hwprobe") or {}).get("gpus") or []
+        primary = next((g for g in gpus if g.get("primary")), gpus[0] if gpus else None)
+        if primary and primary.get("bandwidth_gb_s"):
+            bw_vram = primary["bandwidth_gb_s"]
+            bw_vram_source = "hwprobe"
     bw_ram = args.bw_ram
     bw_ram_source = "flag" if bw_ram is not None else None
     calibration = None
@@ -622,7 +666,7 @@ def main(argv=None) -> int:
                     kv_grid[0], n_predict,
                     os.path.join(logs_dir, "calibration.log"),
                     ot_flags=ot_probe_flags, nkvo=probe_nkvo,
-                    sampling=sampling)
+                    sampling=sampling, bw_vram_gbs=bw_vram)
             except BenchError as e:
                 # A failed probe must not kill the run: continue without
                 # ceiling data (same degrade-don't-guess philosophy as the
@@ -633,19 +677,12 @@ def main(argv=None) -> int:
                 bw_ram_source = ("calibration" if calibrate is True
                                  else "auto-calibration")
                 print(f"moe-pick: calibrated BW_ram = {bw_ram:.1f} GB/s "
-                      f"(probe {calibration['decode_tps']} t/s)", file=sys.stderr)
+                      f"(probe {calibration.get('decode_tps')} t/s"
+                      + (f", implied {calibration['bw_ram_implied_gbs']} GB/s, "
+                         f"{calibration['bw_correction']}"
+                         if "bw_ram_implied_gbs" in calibration else "")
+                      + ")", file=sys.stderr)
 
-    # Ceiling prediction (v1): needs a bandwidth source. VRAM defaults to the
-    # hwprobe primary-GPU estimate when available; RAM comes from the
-    # calibration probe or --bw-ram (hwprobe reports no RAM bandwidth here).
-    bw_vram = args.bw_vram
-    bw_vram_source = "flag" if bw_vram is not None else None
-    if bw_vram is None:
-        gpus = (machine.get("hwprobe") or {}).get("gpus") or []
-        primary = next((g for g in gpus if g.get("primary")), gpus[0] if gpus else None)
-        if primary and primary.get("bandwidth_gb_s"):
-            bw_vram = primary["bandwidth_gb_s"]
-            bw_vram_source = "hwprobe"
     ceiling_seq_len = args.ceiling_seq_len or n_predict
     if bw_ram is not None or bw_vram is not None:
         candidates = [annotate_candidate(

@@ -26,6 +26,15 @@ class ReportError(Exception):
     """Raised on malformed results files."""
 
 
+# Display labels for ceiling_basis values in verdict prose (r21: the
+# additive model's basis reads awkwardly raw).
+_BASIS_DISPLAY = {
+    "additive-bandwidth": "additive ram+vram bandwidth",
+    "ram-bandwidth": "ram-bandwidth",
+    "vram-bandwidth": "vram-bandwidth",
+}
+
+
 def load_results(path: str) -> dict:
     """Parse results.jsonl into {"run": header, "candidates": {id: rec}, "measures": [...]}.
 
@@ -467,7 +476,8 @@ def write_report_and_recommend(results_path: str, out_md: str,
         meas = stats[rec_id].get("decode_tps")
         if ceil and meas:
             pct = 100.0 * meas / ceil
-            basis = rec.get("ceiling_basis") or "bandwidth"
+            basis = _BASIS_DISPLAY.get(rec.get("ceiling_basis"),
+                                       rec.get("ceiling_basis") or "bandwidth")
             if pct > 100:
                 L.append(f"Candidate {rec_id} measured **{pct:.0f}% of its predicted {basis} "
                          f"ceiling** — above the bound, so the bandwidth estimate is too low. "

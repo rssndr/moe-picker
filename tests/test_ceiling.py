@@ -82,16 +82,21 @@ class TestActiveBytes(unittest.TestCase):
 
 class TestCeilingTps(unittest.TestCase):
     def test_ram_bound_binding(self):
-        # ram 200 B @ 10 GB/s → 50 M t/s; vram 2492 B @ 300 GB/s → 120 M t/s
+        # additive model (r21): t = 200/10e9 + 2492/300e9 = 28.3 ns;
+        # the ram term (20 ns) is the larger one -> binding "ram"
         c = ceiling_tps({"ram": 200, "vram": 2492}, bw_ram_gbs=10, bw_vram_gbs=300)
-        self.assertAlmostEqual(c["ceiling_tps"], 10e9 / 200)
+        self.assertAlmostEqual(c["ceiling_tps"],
+                               1.0 / (200 / 10e9 + 2492 / 300e9))
         self.assertEqual(c["binding"], "ram")
-        self.assertEqual(c["basis"], "ram-bandwidth")
+        self.assertEqual(c["basis"], "additive-bandwidth")
 
     def test_vram_bound_binding(self):
+        # vram term (3.3 ms) dwarfs the ram term (10 ns) -> binding "vram"
         c = ceiling_tps({"ram": 100, "vram": 10 ** 9}, bw_ram_gbs=10, bw_vram_gbs=300)
-        self.assertAlmostEqual(c["ceiling_tps"], 300e9 / 10 ** 9)
+        self.assertAlmostEqual(c["ceiling_tps"],
+                               1.0 / (100 / 10e9 + 10 ** 9 / 300e9))
         self.assertEqual(c["binding"], "vram")
+        self.assertEqual(c["basis"], "additive-bandwidth")
 
     def test_no_bandwidth_data(self):
         c = ceiling_tps({"ram": 200, "vram": 100})
@@ -108,7 +113,7 @@ class TestAnnotate(unittest.TestCase):
         out = annotate_candidate(_model(), _cand(1), seq_len=10, bw_ram_gbs=18)
         self.assertEqual(out["active_ram_bytes"], 100)
         self.assertIsNotNone(out["ceiling_tps"])
-        self.assertEqual(out["ceiling_basis"], "ram-bandwidth")
+        self.assertEqual(out["ceiling_basis"], "additive-bandwidth")
         # original candidate untouched
         self.assertNotIn("ceiling_tps", _cand(1))
 

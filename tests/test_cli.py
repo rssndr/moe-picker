@@ -343,7 +343,7 @@ class TestCliFitOnly(unittest.TestCase):
         # k=4: all experts on CPU → RAM-bound ceiling from --bw-ram
         self.assertGreater(k4["active_ram_bytes"], 0)
         self.assertGreater(k4["ceiling_tps"], 0)
-        self.assertEqual(k4["ceiling_basis"], "ram-bandwidth")
+        self.assertEqual(k4["ceiling_basis"], "additive-bandwidth")
         self.assertEqual(k4["ceiling_binding"], "ram")
 
 
@@ -391,7 +391,7 @@ class TestCliFitOnly(unittest.TestCase):
         cands = [r for r in records if r["kind"] == "candidate"]
         k4 = next(c for c in cands if c["ncmoe"] == 4)
         self.assertIsNotNone(k4["ceiling_tps"])
-        self.assertEqual(k4["ceiling_basis"], "ram-bandwidth")
+        self.assertEqual(k4["ceiling_basis"], "additive-bandwidth")
 
     def test_ingest_failure_returns_2(self):
         from moe_pick.gguf import ModelError
@@ -1241,3 +1241,42 @@ class TestCliFitOnly(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCalibrationCorrection(unittest.TestCase):
+    """r21: the probe's implied BW_ram is corrected to true BW_ram with
+    the additive model (1/BW_ram = 1/implied - (vram/ram)/BW_vram)."""
+
+    def _probe(self, tps, bw_vram):
+        model = _synthetic_model()
+        mock_server = mock.Mock()
+        mock_server.start.return_value = 1.0
+        resp = {"timings": {"predicted_per_second": tps}}
+        mock_server.complete.side_effect = [resp, resp]  # warmup + measure
+        with mock.patch.object(cli, "Server", return_value=mock_server):
+            return cli.calibrate_bw_ram(
+                "/fake/bin", model, 8181, ["-c", "4096"], "q8_0", 64,
+                "/tmp/x.log", bw_vram_gbs=bw_vram)
+
+    def test_correction_applied(self):
+        bw, info = self._probe(tps=5.0, bw_vram=150.0)
+        implied = info["active_ram_bytes"] * 5.0 / 1e9  # unrounded
+        ram, vram = info["active_ram_bytes"], info["active_vram_bytes"]
+        expected = 1.0 / (1.0 / implied - (vram / ram) / 150.0)
+        self.assertAlmostEqual(bw, expected, places=9)
+        self.assertAlmostEqual(info["bw_ram_gbs"], round(expected, 2), places=6)
+        self.assertGreater(bw, implied)  # correction raises the estimate
+        self.assertIn("additive", info["bw_correction"])
+
+    def test_no_correction_without_bw_vram(self):
+        bw, info = self._probe(tps=5.0, bw_vram=None)
+        implied = info["active_ram_bytes"] * 5.0 / 1e9
+        self.assertAlmostEqual(bw, implied, places=9)
+        self.assertIn("none", info["bw_correction"])
+
+    def test_correction_guard_keeps_implied_when_inapplicable(self):
+        # BW_vram absurdly low -> denominator <= 0 -> keep implied
+        bw, info = self._probe(tps=5.0, bw_vram=0.001)
+        implied = info["active_ram_bytes"] * 5.0 / 1e9
+        self.assertAlmostEqual(bw, implied, places=9)
+        self.assertIn("not applicable", info["bw_correction"])

@@ -33,7 +33,7 @@ def _cand(cid, ceiling=None, decode_runs=(27, 27, 27), vram=5000):
     c = {"id": cid, "ncmoe": 34, "ub": 2048, "kv": "q8_0", "fits": True,
          "flags": ["-ngl", "99", "-ncmoe", "34", "-ub", "2048"]}
     if ceiling is not None:
-        c.update({"ceiling_tps": ceiling, "ceiling_basis": "ram-bandwidth",
+        c.update({"ceiling_tps": ceiling, "ceiling_basis": "additive-bandwidth",
                   "ceiling_binding": "ram", "active_ram_bytes": 500_000_000})
     measures = [{"kind": "measure", "candidate_id": cid, "order": 0,
                  "phase": "load", "run": 0, "load_s": 10.0, "error": None}]
@@ -63,7 +63,7 @@ class TestCeilingReport(unittest.TestCase):
         self.assertIn("vs ceiling", text)
         self.assertIn("90% (ram)", text)
         self.assertIn("## Ceiling verdict", text)
-        self.assertIn("90% of its ram-bandwidth ceiling", text)
+        self.assertIn("90% of its additive ram+vram bandwidth ceiling", text)
         self.assertIn("bandwidth-bound", text)
         self.assertIn("Stop tuning flags", text)
 
@@ -92,7 +92,7 @@ class TestCeilingReport(unittest.TestCase):
         c1, m1 = _cand(1, ceiling=40.0, decode_runs=(30, 30))
         c2 = {"id": 2, "ncmoe": 39, "ub": 2048, "kv": "q8_0", "fits": True,
               "flags": ["-ngl", "99", "-ncmoe", "39", "-ub", "2048"],
-              "ceiling_tps": 20.0, "ceiling_basis": "ram-bandwidth",
+              "ceiling_tps": 20.0, "ceiling_basis": "additive-bandwidth",
               "ceiling_binding": "ram", "active_ram_bytes": 900_000_000}
         m2 = [{"kind": "measure", "candidate_id": 2, "order": 5, "phase": "pruned",
                "run": None, "ceiling_tps": 20.0, "best_measured_tps": 30.0,
