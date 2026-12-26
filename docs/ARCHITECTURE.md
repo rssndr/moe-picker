@@ -1,6 +1,6 @@
 # MoE flag picker — architecture
 
-Design spec, kept in sync with the implementation (currently through r16;
+Design spec, kept in sync with the implementation (currently through r19;
 per-revision contract log in `SPEC.md`, same folder). Companion to
 `NOTES.md` (same folder) for the why and the validation log.
 
@@ -92,10 +92,21 @@ verified against llama.cpp `common/arg.cpp:2803`):
 ```
 GPU_resident(k) = (L−k)·expert_bytes + attn_all_layers + embd + vocab
                   + shared_expert_bytes   (always GPU, any k — see note)
-KV_bytes(ctx, kv_type) = f(heads_kv, head_dim, layers, ctx, quant)
+KV_bytes(ctx, kv_type) = f(heads_kv, head_dim, ATTENTION layers, ctx, quant)
 fits(k) ⟺ GPU_resident(k) + KV_vram + compute_buf + margin ≤ VRAM_cap
    KV_vram = KV_bytes, or 0 under -nkvo (KV kept on CPU)
 ```
+
+**Placement math corrections (r17, probe-verified against the engine's own
+`llama_get_memory_breakdown` — see NOTES.md):** KV_bytes counts **trunk
+attention layers only** (`attention_layers()`, derived from metadata +
+tensor inventory) — hybrid models in the collection have attention on
+~1/4 of layers, so block_count overestimated KV ~3.7x. QSA models add an
+indexer cache (`indexer_bytes()`, follows -nkvo). `token_embd.weight` is
+always CPU-resident in the engine and is excluded from GPU resident.
+MTP-layer weights are excluded when spec is off (engine ignores them).
+SWA/MLA/per-layer-array metadata fail loudly at ingest; the recurrent
+(SSM) state is a fixed per-sequence allocation absorbed by margin_mb.
 
 **Shared experts (v0.1):** `ffn_*_shexp` tensors are *not* covered by the
 `-ncmoe`/`-cmoe` CPU override — `LLM_FFN_EXPS_REGEX` matches routed `*_exps`
@@ -116,9 +127,17 @@ Grid extensions added after v0:
 
 - **Spec variants (r9, v2):** `--spec-grid` crosses the frontier with
   spec-decode variants (`off`, `mtp1cpu`, `mtp3cpu`, `mtp3gpu`); the
-  draft's own KV cache is added to the VRAM budget. Default `auto` (r15):
+  draft's own KV cache is added to the VRAM budget **at f16 always**
+  (r19: the draft context's cache type defaults to F16 in the engine and
+  no CLI flag overrides it — live-verified; sizing it at the candidate's
+  KV type underestimated it ~1.9–3.6x and marked OOM-at-load candidates
+  as fitting). Default `auto` (r15):
   `["off", "mtp3cpu"]` when the model has MTP AND the engine's `--help`
-  advertises spec support (probed, fail-soft).
+  advertises spec support (probed, fail-soft). **Measurement caveat
+  (r19, measured):** spec speedups are bench-protocol numbers
+  (temperature 0) — at realistic sampling (temp 1.0/top_p 0.95/top_k 20)
+  draft acceptance on Sage dropped from 88.5% to ~51% and the +43%
+  temp-0 speedup evaporated (−3%, within noise). See NOTES.md.
 - **KV spill (r11):** `--kv-spill` sets `KV_vram = 0` in the budget for
   engines that auto-offload KV to RAM when it exceeds VRAM headroom
   (verified live on the distro build; NOT probed automatically —
@@ -146,6 +165,18 @@ For each feasible candidate, predict the decode ceiling:
   small batch) — usually not binding at batch 1; the wall is elsewhere
   (capacity → more CPU experts → back to case 1).
 - Mixed placements interpolate.
+
+**Known limit (r19, measured):** the ceiling is a short-sequence
+memory-bandwidth bound. At long sequence lengths decode slows beyond the
+model's prediction — measured on Sage k=38 @262k: 33.85 t/s short prompt
+vs 28.25 t/s at 60k context (ratio 0.834) while the min-model predicts
+no change. The additive-memory alternative (t = ram/BW_ram +
+vram/BW_vram) predicts only a 6% drop; fitting the measured drop with
+memory terms alone implies an implausible BW_vram ≈ 74 GB/s — the
+dominant missing term is attention **compute** over the cache, which
+scales with seq_len. The min model is kept (accurate in its validated
+short-seq RAM-dominant regime, measured 103% of ceiling); treat ceilings
+at long ctx as optimistic.
 
 **Calibration** (`--calibrate-bandwidth`, v1): prefer a *weight-streaming*
 calibration — time a full pass over the model's weights (e.g. a
@@ -183,6 +214,22 @@ Uses:
    smaller quant or more VRAM."* A pure bench loop can never say this.
 
 ### Stage 4 — Benchmark protocol (the hard part)
+
+Run-level, before the plan:
+
+- **Pre-flight VRAM check** (r18, default on, `--no-preflight` to skip;
+  per spec variant since r19): the analytic budget folds compute buffers
+  into `--margin-mb`, but they are large (1.7–3.5 GB measured at
+  b=2048–4096) and grow with ctx/batch — a flat margin marks configs as
+  fitting that OOM at load (live repro: Sage k=29 @32k loaded at 7784 MB
+  vs a 7680 MB cap). The picker loads the highest-need fitting candidate
+  of each spec variant (max 2 per variant, 4 total), demotes candidates
+  that OOM at load, and adjusts the remaining fit decisions by the
+  measured overhead. The draft context's own compute buffer (~1846 MiB
+  at 262k) is why the measurement is per variant. When all probes fail,
+  un-probed candidates keep analytic fits with an explicit warning
+  (raise `--margin-mb`); the bench records any OOM honestly per
+  candidate. Fit-only runs are analytic only and optimistic at long ctx.
 
 Per candidate:
 

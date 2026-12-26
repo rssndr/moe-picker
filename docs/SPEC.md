@@ -2,9 +2,57 @@
 
 Build contract, originally written for v0's four parallel coding tasks
 (A–D); the revision history below tracks every contract change through
-r16 (v2). Design spec: `ARCHITECTURE.md` (same folder, see Phasing).
+r19. Design spec: `ARCHITECTURE.md` (same folder, see Phasing).
 
 Revision history:
+- r19 (draft KV always f16 + per-variant pre-flight; found live during
+  external-review point-6 testing): the MTP draft context's KV cache type
+  is ALWAYS f16 regardless of --cache-type-k/v —
+  `common_params_speculative_draft` defaults cache_type_k/v to
+  GGML_TYPE_F16 (common.h:365,617), no CLI flag overrides them, and
+  `common_base_params_to_speculative` copies them into the draft context
+  params (common/speculative.cpp:3189-3190, called from
+  server-context.cpp:1375). Live proof: the draft KV alloc that OOMed at
+  Sage k=38 @262k q8_0 was exactly 512 MiB = 1 layer × f16 × 262k ctx.
+  `enumerate_candidates` now sizes draft_kv_bytes/draft_indexer_bytes at
+  f16 (was: candidate's kv_type, underestimating ~1.9x q8_0 / ~3.6x
+  q4_0). The pre-flight VRAM check is now PER SPEC VARIANT (the draft
+  context adds its own compute buffer, ~1846 MiB measured at 262k): max 2
+  loads per variant, 4 total; sort key, `_preflight_vram` predicted bytes
+  and the fit adjustment all include draft cache bytes; run header
+  records `preflight.overhead_mb_by_variant` (was `overhead_mb`).
+- r18 (external review points 1, 2, 7, 8 + pre-flight VRAM check):
+  `-ngl` is L+1 per model (was hardcoded 99); `-b` defaults to max(ub
+  grid) since llama.cpp caps n_ubatch at n_batch (explicit `-b` in
+  --extra-flags wins; header records bench.batch_size/batch_source);
+  `Server.start` refuses to spawn on a busy port (SO_REUSEADDR tolerates
+  TIME_WAIT) and verifies server identity via /props model_path after
+  /health; auto VRAM cap warns when VRAM is already in use (header
+  records vram_used_mb); new pre-flight VRAM check (default on,
+  `--no-preflight` to skip): loads the highest-need fitting candidates
+  (max 3), demotes OOM-at-load candidates, and adjusts remaining fit
+  decisions by the measured compute-buffer overhead (live repro that
+  motivated it: Sage k=29 @32k loaded at 7784 MB vs 7680 cap).
+- r17 (probe-verified placement math; external review points 3+4):
+  main-context KV counts TRUNK ATTENTION LAYERS ONLY —
+  `attention_layers()` derives them from metadata
+  (attention.recurrent_layers / full_attention_interval) with a
+  tensor-inventory cross-check (separate attn_k.weight/attn_v.weight
+  only; fused attn_qkv.weight on recurrent layers is the gated-delta-net
+  projection, NOT a cache) — block_count overestimated KV ~3.7x on the
+  hybrid models in the collection. New `indexer_bytes()` for QSA indexer
+  caches (attention.indexer.key_length, 2 matrices per trunk attention
+  layer, follows -nkvo). `token_embd.weight` is always CPU-resident in
+  the engine (llama-model.cpp:1943) — excluded from GPU resident and
+  from -ot stems. MTP-layer weights excluded from resident when spec is
+  off (engine ignores them); mtp*cpu variants keep draft experts on CPU.
+  `value_length` sizes the V row separately; per-layer array attention
+  metadata, sliding-window attention and MLA (kv_lora_rank/q_lora_rank)
+  fail loudly at ingest; attn_kv_a_mqa no longer false-matches the
+  head_dim cross-check; recurrent (SSM) state documented as a fixed
+  per-sequence allocation absorbed by margin_mb. All verified EXACTLY
+  against the engine via a C++ probe on `llama_get_memory_breakdown`
+  (src/llama-ext.h) on all three real models — see docs/NOTES.md.
 - r2 (post Task B review): `--cache-ram` corrected to `-nkvo` (KV-offload
   lever); Stage 2 resident formula fixed (k / L−k); exact ggml KV block sizes.
 - r3 (post A–D first-delivery review): tensor records gain `dims`; run header

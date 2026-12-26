@@ -222,3 +222,135 @@ guess.
   feasible-but-unvisited candidates "not benchmarked (--limit N)"
   instead of "no successful runs", and the recommended command is
   printed to stdout (previously only in report.md).
+
+## External review round (r17–r19) — validation log
+
+An external review of the public repo produced 9 points; all were
+investigated with live experiments on the real models. Points 1, 2, 7, 8
+were confirmed and fixed in r18; points 3, 4 confirmed and fixed in r17;
+point 9 (README style) fixed in r19 docs. Points 5 and 6 were tested with
+dedicated live experiments (below) — point 6 confirmed, point 5 refuted
+in its proposed form. One NEW bug was found during point-6 testing and
+fixed in r19 (draft KV always f16).
+
+### r17 — probe-verified placement math (points 3+4)
+
+Method: a C++ probe (`/tmp/memprobe/probe`, source `probe.cpp`) linked
+against the user's engine build, calling `llama_get_memory_breakdown`
+(src/llama-ext.h) — the engine's OWN buffer accounting, all-CPU load, per
+buffer (model/context/compute). Ground truth, not nvidia-smi slopes
+(ctx-linear compute buffers pollute those).
+
+- Main-context KV = **trunk attention layers only** (engine filter
+  `il < n_layer() && !is_recr(il)`). Qwen4/Sage/Tiel are all hybrids with
+  attention on ~1/4 of layers: **10 trunk KV layers each**, not
+  block_count 40-41 (~3.7x overestimate before). Derived in
+  `attention_layers()` from metadata (`attention.recurrent_layers` /
+  `full_attention_interval`) with tensor-inventory cross-check — only
+  separate `attn_k.weight`/`attn_v.weight` count; fused `attn_qkv.weight`
+  on qwen35moe recurrent layers is the gated-delta-net projection.
+- Measured context slopes (all-CPU probe): Sage **5760 B/token** at q4_0
+  (10 layers × 576 B) + fixed recurrent state 68,648,960 B (65.5 MiB);
+  Qwen4 **7200 B/token** = 5760 KV + 1440 indexer (QSA indexer cache:
+  2 matrices × `attention.indexer.key_length` 128 per trunk attention
+  layer, at KV type, follows -nkvo); Qwen4 q8_0 slope 13600 = 10880 +
+  2720. Formula matches exactly.
+- `token_embd.weight` is ALWAYS CPU-resident in the engine
+  (llama-model.cpp:1943) — excluded from GPU resident and from -ot stems.
+  Qwen4 k=38 resident: modeled 2847.5 MiB vs probe 2848.0 MiB.
+- GPU context @262k q4_0 (Qwen4): probe 1,959,004,672 B vs formula
+  1,959,002,112 B (0.0001% off). Under -nkvo GPU context = 0.
+- MTP-layer weights are ignored by the engine when spec is off ("model
+  has unused tensor blk.40.*") — excluded from resident for off variants.
+- Live consequence: the user's actual `qwen4()` config (k=38, -ot,
+  q4_0 @262k) loads at **7600 MB** VRAM; the old math predicted 9656 MB
+  (impossible on an 8 GB card) — proving the old KV math wrong. The new
+  math marks it fitting.
+- Fail-loudly additions: SWA (`attention.sliding_window`), MLA
+  (`attention.kv_lora_rank`/`q_lora_rank`), per-layer array attention
+  metadata → ModelError at ingest; `attn_kv_a_mqa` no longer
+  false-matches the head_dim cross-check; `value_length` sizes V rows
+  separately.
+
+### r18 — quick fixes (points 1, 2, 7, 8) + pre-flight VRAM check
+
+- Point 2's margin half reproduced live first: Sage k=29 @32k loaded at
+  **7784 MB against a 7680 MB cap** and OOMed on the 2nd request — the
+  ctx-linear compute buffer (measured 1.7–3.5 GB at b=2048–4096) is not
+  covered by a flat 512 MB margin. Fix: pre-flight VRAM check (default
+  on, `--no-preflight` to skip) — loads the highest-need fitting
+  candidates, demotes OOM-at-load ones, adjusts remaining fits by the
+  measured overhead. Live: "pre-flight measured 908 MB VRAM overhead >
+  margin 512 MB — adjusting fit decisions", 26→24 fitting, visits ran
+  clean.
+- Point 1 (port race), 7 (VRAM-used warning), 8 (-ngl = L+1) confirmed
+  by code reading; fixed with tests.
+
+### r19 — NEW bug found during point-6 testing: draft KV is always f16
+
+The picker marked mtp3cpu k=38 @262k q8_0 as fitting; the engine OOMed
+loading it. The failed alloc was **exactly 512 MiB** =
+1 draft layer × 2(K+V) × 2(hkv) × 256(hd) × **2 B (f16)** × 262144 ctx —
+not the 285 MiB q8_0 would give. Source-verified root cause:
+`common_params_speculative_draft.cache_type_k/v` default to
+GGML_TYPE_F16 (common.h:365,617), no CLI flag overrides them, and
+`common_base_params_to_speculative` copies them into the draft context
+params (common/speculative.cpp:3189-3190, called from
+server-context.cpp:1375). The picker sized the draft cache at the
+candidate's KV type (underestimate ~1.9x at q8_0, ~3.6x at q4_0). Fixed
+in placement + per-variant pre-flight (the draft context also adds its
+own compute buffer, ~1846 MiB measured at 262k on Sage, which an
+off-variant overhead would not cover). Live verification run at 262k
+q8_0: per-variant probes demoted mtp3cpu k=35/36 and off k=34/35 (all
+OOM at load — at 262k even off candidates need >margin compute
+buffers); visits on k≥36 ran clean, front [75] (k=37 off). Existing
+spec tests all used `kv_grid=["f16"]`, which is why the bug was
+invisible to the suite; a regression test with quantized KV grids was
+added.
+
+### Point 5 experiment — ceiling min vs additive (review's proposed fix refuted)
+
+Sage k=38 @262k q8_0, b=2048 ub=2048 fa on, engine 1.1.1-dev:
+- Short prompt (29 tokens): 34.13 / 33.72 / 33.85 t/s (median 33.85).
+- Long prompt (60,491 tokens, cache_prompt reuse): 28.28 / 28.22 t/s
+  (first uncached 26.75). **Ratio 0.834 — a 16.5% drop.**
+- Active bytes (picker's own model): seq_len=128 → ram 550 / vram 1147
+  MiB; seq_len=100k → ram 550 / vram 2183 MiB.
+- Min model (BW_ram 18, BW_vram 300): ceiling = min(32.7, 261) = 32.7
+  t/s in BOTH regimes (RAM-bound) → predicts ratio 1.0. **Misses the
+  drop entirely.**
+- Additive memory model (t = ram/BW_ram + vram/BW_vram): predicts
+  29.1 → 27.4 t/s (ratio 0.94) — right direction, wrong magnitude.
+  Fitting the measured ratio with memory-only terms implies
+  BW_vram ≈ 74 GB/s — implausible for this GPU. **The dominant missing
+  term at long sequence length is attention COMPUTE** (QK/AV over the
+  cache, scales with seq_len), not memory bandwidth.
+- Verdict: keep the min model — it is accurate in its validated regime
+  (short-seq, RAM-dominant: measured 33.85 vs ceiling 32.7 = 103%).
+  The review's additive-memory fix would make ceilings ~12% pessimistic
+  there and still miss the long-seq drop. Documented as a known limit
+  (README + code docs): the ceiling is a short-sequence
+  memory-bandwidth bound; at long ctx it is optimistic. The low-k
+  VRAM-dominant regime (where min vs additive diverge most) is
+  unreachable on 8 GB VRAM with 35B-class models — untestable here.
+- Bonus measurement: 60,491-token prefill at **829.6 t/s** (matches the
+  user's ~1000 t/s prefill logs).
+
+### Point 6 experiment — MTP speedup does not carry over to sampled generation (CONFIRMED)
+
+Sage k=32 @32k q8_0, off vs mtp3cpu, n_predict 256:
+- Temp 0 (bench protocol, short prompt): off 35.58/38.64 t/s; mtp3cpu
+  52.71/53.52 t/s with draft acceptance 185/209 = **88.5%** → **+43%**.
+- Realistic sampling (temp 1.0, top_p 0.95, top_k 20, min_p 0.0,
+  repeat_penalty 1.0, 53-token technical prompt): off
+  40.70/40.04/40.85 t/s; mtp3cpu 38.21/43.42/39.62 t/s with acceptance
+  152/303, 163/273, 154/300 ≈ **51%** → speedup **evaporates** (−3%,
+  within noise).
+- Verdict: the review's caveat is confirmed strongly. Greedy temp-0
+  decoding produces predictable text the draft accepts ~88% of the
+  time; at temp 1.0 acceptance roughly halves and the realized speedup
+  vanishes on this model/config. The bench protocol stays temp 0 (for
+  comparability) but the limitation is now documented in README scope /
+  limits. Changing the bench sampling protocol (e.g. a
+  `--temperature` flag) is an open decision — it would break
+  comparability with all historical runs.
