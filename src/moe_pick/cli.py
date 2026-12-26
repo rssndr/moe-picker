@@ -579,12 +579,27 @@ def _batch_filling_prompt(server, base: str, min_tokens: int,
     max_tokens so the warmup itself never overflows the context.
     When /tokenize is unavailable the fallback is a char heuristic
     (4 chars/token, capped at 4M chars) — recorded, not silent.
+    Guards (r23 follow-up, review): an EMPTY base (empty --prompt-file
+    / --prefill-file) tokenizes to 0 tokens and doubling it never
+    grows — both loops would spin forever — so it falls back to
+    BENCH_PROMPT (recorded; an empty warmup prompt could never fill
+    the batch anyway, and the bench itself still uses the user's
+    prompt); the growth loop also breaks when the token count stalls.
     Returns (prompt, info); info records the source and token count.
     """
     info = {"base_chars": len(base), "min_tokens": min_tokens}
     if min_tokens <= 0:
         info["source"] = "base-alone"
         return base, info
+    if not base:
+        # Empty --prompt-file/--prefill-file: tokenizes to 0 tokens and
+        # doubling never grows (infinite loop), and an empty warmup
+        # prompt could never fill the batch anyway — fall back to
+        # BENCH_PROMPT, recorded. The bench itself still uses the
+        # user's (empty) prompt; only the pre-flight warmup differs.
+        base = BENCH_PROMPT
+        info["base_chars"] = len(base)
+        info["empty_base_fallback"] = True
 
     def _tok(text: str) -> int:
         n = server.tokenize(text)
@@ -601,11 +616,13 @@ def _batch_filling_prompt(server, base: str, min_tokens: int,
         while n_cur < min_tokens:
             cand = prompt + prompt  # double
             n_cand = _tok(cand)
+            if n_cand <= n_cur:
+                break  # token count stalled — cannot grow further
             if max_tokens and n_cand > max_tokens:
                 cand = prompt + base  # top up one copy at a time instead
                 n_cand = _tok(cand)
-                if max_tokens and n_cand > max_tokens:
-                    break  # cannot grow further without overflowing ctx
+                if n_cand <= n_cur or (max_tokens and n_cand > max_tokens):
+                    break  # stalled, or cannot grow without overflowing ctx
             prompt, n_cur = cand, n_cand
         info.update({"source": "tokenize", "tokens": n_cur})
         return prompt, info

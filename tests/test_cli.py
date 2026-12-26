@@ -1792,3 +1792,33 @@ class TestBatchFillingPrompt(unittest.TestCase):
         prompt, info = cli._batch_filling_prompt(srv, "abc", 0)
         self.assertEqual(prompt, "abc")
         self.assertEqual(info["source"], "base-alone")
+
+    def test_empty_base_falls_back_to_bench_prompt(self):
+        # r23 follow-up (review): an empty --prompt-file tokenizes to 0
+        # tokens and doubling it would loop forever — fall back to
+        # BENCH_PROMPT, recorded (terminates; would hang before the fix)
+        srv = self._FakeServer()
+        prompt, info = cli._batch_filling_prompt(srv, "", 10)
+        self.assertEqual(prompt, cli.BENCH_PROMPT)
+        self.assertTrue(info["empty_base_fallback"])
+        self.assertEqual(info["source"], "tokenize")
+
+    def test_empty_base_with_tokenize_failure_terminates(self):
+        # empty base AND no /tokenize: the char-heuristic loop must
+        # also terminate (base is replaced before the fallback)
+        srv = self._FakeServer(fail=True)
+        prompt, info = cli._batch_filling_prompt(srv, "", 10)
+        self.assertTrue(info["empty_base_fallback"])
+        self.assertEqual(info["source"], "char-heuristic (no /tokenize)")
+        self.assertGreaterEqual(len(prompt), 4 * 10)
+
+    def test_stalled_token_count_terminates(self):
+        # a base that tokenizes to 0 (or any count that stops growing)
+        # must break the growth loop, not spin forever
+        class _ZeroServer:
+            def tokenize(self, text):
+                return 0
+        prompt, info = cli._batch_filling_prompt(_ZeroServer(), "x" * 40, 100)
+        self.assertEqual(prompt, "x" * 40)
+        self.assertEqual(info["source"], "tokenize")
+        self.assertEqual(info["tokens"], 0)

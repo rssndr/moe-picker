@@ -568,3 +568,14 @@ the header records source "tokenize", 3585 tokens >= 2048 min on Sage
 real 644 MiB draft-compute-buffer OOM at load.
 
 Test count: 295 (was 284 at r22).
+
+### Follow-up — empty-prompt infinite loop (review)
+
+An empty --prompt-file/--prefill-file tokenizes to 0 tokens; doubling
+it never grows, so both _batch_filling_prompt loops (tokenize growth
+and the char-heuristic fallback) would spin forever. Fixed: an empty
+base falls back to BENCH_PROMPT for the pre-flight warmup (recorded as
+empty_base_fallback; the bench itself still uses the user's prompt —
+an empty warmup could never fill the batch anyway), and the growth
+loop breaks when the token count stalls. Three regression tests; 298
+tests total.
