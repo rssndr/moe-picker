@@ -672,3 +672,33 @@ with the picker's math); calibration solved (BW_ram 30.9, BW_vram
 (2 x 10880 B/token x 2048 = 44564480, exact).
 
 Tests: 344 (was 327).
+
+## r26 — review points 1+2 (np source switch + training-context check)
+
+Point 1 (--np-from): derive_np(entry, source) — "requests" (default)
+uses peak_concurrent_requests (avoids queueing), "conversations" uses
+peak_parallel_conversations (one slot per active conversation; keeps
+prefixes cached between requests, avoiding the cross-conversation
+eviction loss llmp ranks high; costs more KV). The conversations
+number is llmp's estimate (think-time-inclusive intervals) — recorded
+as a caveat in the derivation info. --np-from without --usage-summary
+prints a note. Fixed the derivation stderr message to name the field
+actually used (it hardcoded peak_concurrent_requests).
+
+Point 2 (training context): this engine build caps per-slot context
+at the model's training context (server-context.cpp n_ctx_slot() =
+min(n_ctx_seq, kv_unified_per_slot, n_ctx_train)) — so a per-slot ctx
+above context_length means requests truncate there while KV is still
+allocated for the larger value. The picker now warns loudly and
+records slot_ctx_capped_at + model.context_length in the header, for
+derived AND explicit ctx; never a silent cap. Your models carry
+context_length 262144 (Sage/Tiel) / 1048576 (Qwen4), so it does not
+bind on them today.
+
+Live: crafted summary (conc 2 / conv 5) with --np-from conversations
+-> -np 5, ctx 10240 (2048/slot x 5), message names the right field;
+Sage --ctx 524288 -> training-context warning; --ctx 262144 -> none.
+No llmp fixture has conv != conc, so the switch was validated with a
+crafted summary + unit tests.
+
+Tests: 353 (was 344).

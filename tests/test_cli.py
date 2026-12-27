@@ -1362,6 +1362,8 @@ class TestUsageSummary(unittest.TestCase):
         us = header["usage_summary"]
         self.assertEqual(us["model"], "sage")
         self.assertEqual(us["np_derivation"]["derived"], 2)
+        self.assertEqual(us["np_derivation"]["field"],
+                         "peak_concurrent_requests")
         self.assertEqual(us["ctx_derivation"]["raw_tokens"], 4000)
         self.assertEqual(us["ctx_derivation"]["per_slot"], 4096)
         self.assertEqual(us["objective_derivation"]["derived"], "decode")
@@ -1405,6 +1407,64 @@ class TestUsageSummary(unittest.TestCase):
         rc, header, err, report = self._run(["--ctx", "4096", "--np", "0"])
         self.assertEqual(rc, 2)
         self.assertIn("--np must be >= 1", err)
+
+    def test_np_from_conversations(self):
+        # r26: --np-from conversations derives from
+        # peak_parallel_conversations (5), not peak_concurrent_requests (2)
+        path = self._write_summary([self._entry(
+            peak_concurrent_requests=2, peak_parallel_conversations=5)])
+        rc, header, err, report = self._run(
+            ["--usage-summary", path, "--np-from", "conversations"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(header["np"], 5)
+        self.assertEqual(header["np_source"], "llmp")
+        d = header["usage_summary"]["np_derivation"]
+        self.assertEqual(d["field"], "peak_parallel_conversations")
+        self.assertIn("estimate", d["caveat"])
+        # the stderr message names the field actually used (r26 fix)
+        self.assertIn("peak_parallel_conversations 5", err)
+        self.assertNotIn("peak_concurrent_requests 2", err)
+        # ctx derivation scales with the resolved np
+        self.assertEqual(header["ctx"], 4096 * 5)
+        self.assertEqual(header["slot_ctx"], 4096)
+
+    def test_np_from_without_summary_notes(self):
+        rc, header, err, report = self._run(
+            ["--ctx", "4096", "--np-from", "conversations"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(header["np"], 1)
+        self.assertEqual(header["np_source"], "default")
+        self.assertIn("no effect without --usage-summary", err)
+
+    def test_slot_ctx_exceeding_training_context_warns(self):
+        # r26: synthetic model context_length = 32768; --ctx 65536 with
+        # np 1 -> per-slot 65536 > 32768 -> loud warning + header record
+        rc, header, err, report = self._run(["--ctx", "65536"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(header["slot_ctx"], 65536)
+        self.assertEqual(header["slot_ctx_capped_at"], 32768)
+        self.assertEqual(header["model"]["context_length"], 32768)
+        self.assertIn("training context", err)
+        self.assertIn("truncate", err)
+
+    def test_no_cap_warning_within_training_context(self):
+        rc, header, err, report = self._run(["--ctx", "32768"])
+        self.assertEqual(rc, 0)
+        self.assertIsNone(header["slot_ctx_capped_at"])
+        self.assertNotIn("training context", err)
+
+    def test_derived_ctx_exceeding_training_context_warns(self):
+        # the cap check covers the derived path too: p90 40000 ->
+        # per-slot 40960 > 32768
+        path = self._write_summary([self._entry(
+            ctx_need_tokens={"p50": 40000, "p90": 40000, "p99": 40000,
+                             "max": 40000, "source": "server"},
+            peak_concurrent_requests=1)])
+        rc, header, err, report = self._run(["--usage-summary", path])
+        self.assertEqual(rc, 0)
+        self.assertEqual(header["slot_ctx"], 40960)
+        self.assertEqual(header["slot_ctx_capped_at"], 32768)
+        self.assertIn("training context", err)
 
     def test_explicit_ctx_wins(self):
         path = self._write_summary([self._entry()])

@@ -71,10 +71,18 @@ moe-pick --model model.gguf --usage-summary summary.json
   objective needs `--prefill-file` (prefill probes) — the picker says so
   instead of producing an empty report.
 - `--np` ← `peak_concurrent_requests` (simultaneous in-flight
-  requests). Each slot gets ctx/np tokens (engine-verified), so a
-  derived `--ctx` is per-request need × np — and an explicit `--ctx`
-  with derived np warns loudly when the per-slot context would
-  truncate your workload.
+  requests; avoids queueing) by default, or `peak_parallel_conversations`
+  with `--np-from conversations` (one slot per active conversation;
+  keeps each conversation's prefix cached between requests, avoiding
+  cross-conversation eviction — at the cost of more KV memory; llmp
+  documents this number as an estimate). Each slot gets ctx/np tokens
+  (engine-verified), so a derived `--ctx` is per-request need × np —
+  and an explicit `--ctx` with derived np warns loudly when the
+  per-slot context would truncate your workload.
+- If the per-slot context exceeds the model's training context
+  (`context_length`), the picker warns: this engine build caps slot
+  context there, so requests would truncate (recorded as
+  `slot_ctx_capped_at` in the header).
 - Explicit `--ctx` / `--np` / `--objective` always win; every
   derivation is recorded in the run header (`ctx_source`, `np_source`,
   `objective_source`, `slot_ctx`, `usage_summary`). Without a summary
@@ -86,6 +94,7 @@ moe-pick --model model.gguf --usage-summary summary.json
 ```bash
 moe-pick --model MODEL.gguf [--ctx CTX] [--np N] \
   [--usage-summary FILE] [--usage-model NAME] [--ctx-percentile p90] \
+  [--np-from requests|conversations] \
   [--engine-bin DIR_OR_BINARY] [--vram-cap MB] [--vram-reserve-mb 512] \
   [--ub "1024 2048 4096"] [--kv "q8_0 q4_0"] [--margin-mb 512] \
   [--spec-grid auto|"off mtp1cpu mtp3cpu mtp3gpu"] \

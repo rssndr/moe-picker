@@ -22,8 +22,9 @@ from .ceiling import annotate_candidate, active_bytes, should_prune
 from .bench import (Server, ClockSampler, make_order, run_candidate, BenchError,
                     BENCH_N_PREDICT, BENCH_PROMPT, parse_timings)
 from .report import write_report_and_recommend, ReportError
-from .usage import (CTX_PERCENTILES, UsageError, derive_ctx, derive_np,
-                    derive_objective, load_usage_summary, select_model)
+from .usage import (CTX_PERCENTILES, NP_SOURCES, UsageError, derive_ctx,
+                    derive_np, derive_objective, load_usage_summary,
+                    select_model)
 
 OBJECTIVES = ("decode", "balanced", "prefill", "load")
 
@@ -425,7 +426,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "(default: p90)")
     p.add_argument("--np", type=int, default=None, metavar="N",
                    help="server slots (-np); default: 1, or derived from the "
-                        "usage summary's peak_concurrent_requests (v3 part 2)")
+                        "usage summary (v3 part 2)")
+    p.add_argument("--np-from", default="requests", choices=NP_SOURCES,
+                   help="which usage-summary field derives --np: 'requests' "
+                        "(peak_concurrent_requests, avoids queueing; default) "
+                        "or 'conversations' (peak_parallel_conversations, one "
+                        "slot per conversation, avoids cache eviction; more KV)")
     p.add_argument("--engine-bin", default="llama-server",
                    help="llama-server binary or the dir containing it")
     p.add_argument("--ub", default="1024 2048 4096", help="space-separated ub grid")
@@ -819,6 +825,9 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 2
     np = args.np if args.np is not None else 1
+    if args.np_from != "requests" and not args.usage_summary:
+        print("moe-pick: note: --np-from has no effect without "
+              "--usage-summary", file=sys.stderr)
     if args.usage_summary:
         try:
             summary = load_usage_summary(args.usage_summary)
@@ -842,14 +851,14 @@ def main(argv=None) -> int:
                       f"{args.model!r} — deriving from the summary's "
                       f"workload", file=sys.stderr)
             if args.np is None:
-                derived_np, usage_info["np_derivation"] = derive_np(entry)
+                derived_np, usage_info["np_derivation"] = derive_np(
+                    entry, args.np_from)
                 if derived_np is not None:
                     np = derived_np
                     np_source = "llmp"
+                    d = usage_info["np_derivation"]
                     print(f"moe-pick: -np {np} derived from usage summary "
-                          f"(peak_concurrent_requests "
-                          f"{entry.get('peak_concurrent_requests')})",
-                          file=sys.stderr)
+                          f"({d['field']} {d['value']})", file=sys.stderr)
             if args.ctx is None:
                 args.ctx, usage_info["ctx_derivation"] = derive_ctx(
                     entry, args.ctx_percentile, n_predict, np)
@@ -892,6 +901,22 @@ def main(argv=None) -> int:
     if args.np is None and np_source == "flag":
         np_source = "default"
     seq = slot_ctx(args.ctx, np)  # per-slot context (engine-verified)
+    # r26 (review point 2): this engine build CAPS the per-slot context at
+    # the model's training context (server-context.cpp n_ctx_slot() =
+    # min(n_ctx_seq, kv_unified_per_slot, n_ctx_train), with its own log
+    # warning). A per-slot ctx above context_length therefore means
+    # requests truncate at context_length while KV is still allocated for
+    # seq — warn loudly and record; never silently cap (the user may
+    # knowingly run extended context on engines that allow it).
+    ctx_train = model.get("context_length")
+    slot_capped_at = None
+    if ctx_train and seq > ctx_train:
+        slot_capped_at = ctx_train
+        print(f"moe-pick: warning: per-slot context {seq} exceeds the "
+              f"model's training context {ctx_train} — this engine caps "
+              f"slot context there, so requests truncate at {ctx_train} "
+              f"(KV is still allocated for {seq} per slot)",
+              file=sys.stderr)
     # The prefill objective reads prefill_tps from phase=="prefill" probe
     # records (--prefill-file); without them every candidate is excluded
     # from the front — fail loudly instead of producing an empty report.
@@ -1150,7 +1175,8 @@ def main(argv=None) -> int:
     run_header = {
         "kind": "run", "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "model": {"path": model["path"], "identity": model["identity"],
-                  "architecture": model["architecture"]},
+                  "architecture": model["architecture"],
+                  "context_length": model.get("context_length")},
         "engine": {"bin": engine_bin, "commit": _engine_commit(engine_bin),
                    "version": _engine_version(engine_bin),
                    "draft_cache_type_flags": draft_ct_flags},
@@ -1158,6 +1184,7 @@ def main(argv=None) -> int:
         "objective": args.objective, "objective_source": objective_source,
         "ctx": args.ctx, "ctx_source": ctx_source,
         "np": np, "np_source": np_source, "slot_ctx": seq,
+        "slot_ctx_capped_at": slot_capped_at,
         "usage_summary": usage_info,
         "vram_cap_mb": vram_cap, "vram_cap_source": vram_cap_source,
         "vram_total_mb": vram_total_mb, "vram_used_mb": vram_used_mb,

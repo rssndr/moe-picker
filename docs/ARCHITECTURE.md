@@ -484,3 +484,8 @@ stems; spec candidates carry no `ceiling_tps` (unknown acceptance).
   (per-slot = pad256(floor(pad256(ctx)/np)), KV scales np ×
   bytes(slot_ctx), draft context inherits); derived ctx = per-slot
   need × np; truncation warning for explicit ctx + np. v3 complete.
+  **r26 refinements (review):** `--np-from requests|conversations`
+  (queueing vs cache-eviction avoidance; conversations is llmp's
+  estimate, recorded) and a training-context warning when per-slot ctx
+  exceeds the model's context_length (the engine caps slot context
+  there).

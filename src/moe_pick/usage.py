@@ -131,22 +131,41 @@ def derive_ctx(entry: dict, percentile: str, n_predict: int,
     return total, info
 
 
-def derive_np(entry: dict) -> tuple[int | None, dict]:
-    """Derive the -np slot count from peak_concurrent_requests (r25).
+NP_SOURCES = ("requests", "conversations")
 
-    Returns (None, info) when not measured — the caller keeps its
-    default (1) and records why. Raises UsageError on a value that is
-    not a positive integer.
+
+def derive_np(entry: dict, source: str = "requests") -> tuple[int | None, dict]:
+    """Derive the -np slot count from the usage summary (r25/r26).
+
+    source "requests" (default): peak_concurrent_requests — simultaneous
+    in-flight requests; the minimum slot count that avoids queueing.
+    source "conversations": peak_parallel_conversations — active
+    conversations; one slot per conversation keeps each conversation's
+    prefix cached between requests (avoids cross-conversation cache
+    eviction, which llmp ranks as a high-severity loss), at the cost of
+    more KV memory. llmp documents the conversations number as an
+    ESTIMATE (intervals include think time) — recorded in info.
+
+    Returns (None, info) when the field is not measured — the caller
+    keeps its default (1) and records why. Raises UsageError on an
+    unknown source or a value that is not a positive integer.
     """
-    peak = entry.get("peak_concurrent_requests")
-    info = {"peak_concurrent_requests": peak}
+    if source not in NP_SOURCES:
+        raise UsageError(
+            f"unknown np source {source!r}; expected one of {NP_SOURCES}")
+    field = ("peak_concurrent_requests" if source == "requests"
+             else "peak_parallel_conversations")
+    peak = entry.get(field)
+    info = {"source": source, "field": field, "value": peak}
+    if source == "conversations":
+        info["caveat"] = ("peak_parallel_conversations is llmp's estimate "
+                          "(conversation intervals include think time)")
     if peak is None:
         info["derived"] = None
-        info["reason"] = "peak_concurrent_requests not measured"
+        info["reason"] = f"{field} not measured"
         return None, info
     if (not isinstance(peak, int) or isinstance(peak, bool) or peak < 1):
-        raise UsageError(
-            f"peak_concurrent_requests is not a positive integer: {peak!r}")
+        raise UsageError(f"{field} is not a positive integer: {peak!r}")
     info["derived"] = peak
     return peak, info
 

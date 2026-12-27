@@ -187,6 +187,32 @@ class TestDeriveNp(unittest.TestCase):
             with self.assertRaises(UsageError):
                 derive_np(_entry(peak_concurrent_requests=bad))
 
+    def test_conversations_source(self):
+        # r26: --np-from conversations picks peak_parallel_conversations
+        np, info = derive_np(_entry(peak_concurrent_requests=2,
+                                    peak_parallel_conversations=5),
+                             source="conversations")
+        self.assertEqual(np, 5)
+        self.assertEqual(info["field"], "peak_parallel_conversations")
+        self.assertIn("estimate", info["caveat"])
+
+    def test_requests_source_default(self):
+        np, info = derive_np(_entry(peak_concurrent_requests=2,
+                                    peak_parallel_conversations=5))
+        self.assertEqual(np, 2)
+        self.assertEqual(info["field"], "peak_concurrent_requests")
+        self.assertNotIn("caveat", info)
+
+    def test_conversations_not_measured(self):
+        np, info = derive_np(_entry(peak_parallel_conversations=None),
+                             source="conversations")
+        self.assertIsNone(np)
+        self.assertIn("peak_parallel_conversations", info["reason"])
+
+    def test_unknown_source(self):
+        with self.assertRaises(UsageError):
+            derive_np(_entry(), source="sessions")
+
 
 class TestDeriveObjective(unittest.TestCase):
     def test_bands(self):

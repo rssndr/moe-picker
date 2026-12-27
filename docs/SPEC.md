@@ -5,6 +5,17 @@ Build contract, originally written for v0's four parallel coding tasks
 r19. Design spec: `ARCHITECTURE.md` (same folder, see Phasing).
 
 Revision history:
+- r26 (review points 1+2): `--np-from requests|conversations` —
+  derive_np(entry, source) picks peak_concurrent_requests (default;
+  avoids queueing) or peak_parallel_conversations (one slot per
+  conversation, avoids cross-conversation cache eviction; llmp
+  estimate caveat recorded). Without --usage-summary the flag prints
+  a note. Training-context check: the engine caps per-slot context at
+  the model's context_length (server-context.cpp n_ctx_slot()), so a
+  per-slot ctx above it (derived OR explicit) now warns loudly and
+  records slot_ctx_capped_at + model.context_length in the header —
+  never a silent cap. Fixed the -np derivation stderr message to name
+  the field actually used.
 - r25 (v3 part 2 — -np from peak_concurrent_requests + recommended
   command fix): engine semantics verified first (llama-context.cpp:
   394-411 + live logs: explicit -np -> kv_unified=false; -c padded to
