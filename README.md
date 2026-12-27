@@ -1,5 +1,7 @@
 # moe-picker
 
+[![PyPI](https://img.shields.io/pypi/v/moe-picker.svg)](https://pypi.org/project/moe-picker/)
+
 Pick the best llama.cpp offload flags for an MoE GGUF under your VRAM cap —
 enumerates candidates, benchmarks them, recommends a command.
 
