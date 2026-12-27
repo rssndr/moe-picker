@@ -46,16 +46,41 @@ moe-pick --model model.gguf --ctx 32768 --engine-bin ~/llama.cpp/build/bin
 # (or ./moe-pick from a repo checkout, without installing)
 ```
 
-Only `--model` and `--ctx` are required (usage choices, not hardware
-facts). VRAM cap, spec-decode grid, CPU-tensor offload and RAM bandwidth
-are auto-detected; every auto-resolution is recorded in the run header.
-Use `--fit-only` first to see the feasible frontier without loading
-anything.
+Only `--model` is required (`--ctx` can be derived from an llmp usage
+summary, see below). VRAM cap, spec-decode grid, CPU-tensor offload and
+RAM bandwidth are auto-detected; every auto-resolution is recorded in
+the run header. Use `--fit-only` first to see the feasible frontier
+without loading anything.
+
+### Deriving ctx and objective from real usage (llmp)
+
+If you record your actual workload with [llmp](https://github.com/rssndr/llmp)
+(`llmp proxy` in front of your server, then `llmp usage-summary recording.jsonl
+--json > summary.json`), the picker can derive its usage choices from
+that recording instead of guessing:
+
+```bash
+moe-pick --model model.gguf --usage-summary summary.json
+```
+
+- `--ctx` ← `ctx_need_tokens` percentile (default p90; `--ctx-percentile
+  p50|p90|p99|max`), rounded up to the next 1024 — prompt *plus*
+  completion tokens, the context a request actually occupies.
+- `--objective` ← `prefill_share` (share of wall time spent prefilling):
+  ≤0.25 → decode, <0.5 → balanced, ≥0.5 → prefill. A derived `prefill`
+  objective needs `--prefill-file` (prefill probes) — the picker says so
+  instead of producing an empty report.
+- Explicit `--ctx` / `--objective` always win; every derivation is
+  recorded in the run header (`ctx_source`, `objective_source`,
+  `usage_summary`). Without a summary everything works as before and
+  the default objective stays labelled a guess. `peak_concurrent_requests`
+  is recorded for a future `-np` derivation (not yet applied).
 
 ## Usage
 
 ```bash
-moe-pick --model MODEL.gguf --ctx CTX \
+moe-pick --model MODEL.gguf [--ctx CTX] \
+  [--usage-summary FILE] [--usage-model NAME] [--ctx-percentile p90] \
   [--engine-bin DIR_OR_BINARY] [--vram-cap MB] [--vram-reserve-mb 512] \
   [--ub "1024 2048 4096"] [--kv "q8_0 q4_0"] [--margin-mb 512] \
   [--spec-grid auto|"off mtp1cpu mtp3cpu mtp3gpu"] \
@@ -164,8 +189,9 @@ to the terminal), `logs/` (per-candidate server stderr).
   protocol); runs before r20 used temperature 0, which inflated
   spec-decode speedups (draft acceptance is sampling-dependent — measured
   on Sage: +43% at temp 0 vs -3% at temp 1.0).
-- Not yet: llmp-derived objectives (deferred). See
-  `docs/ARCHITECTURE.md` Phasing.
+- Not yet: `-np` slot count derived from llmp's
+  `peak_concurrent_requests` (v3 part 2 — needs the engine's `-c`/`-np`
+  KV semantics verified first). See `docs/ARCHITECTURE.md` Phasing.
 
 ## Protocol honesty
 

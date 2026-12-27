@@ -39,9 +39,10 @@ speed? The decision space:
   *estimate* (bus width × clock). The ceiling model needs effective
   bandwidth; optionally calibrate with a simple stream/memcpy test before
   trusting ceilings quantitatively.
-- `llmp` (`~/projects/llmp`) — future input: real context-length
-  distribution → `--ctx` target; real prefill/decode balance → objective
-  weights. Not a v0 dependency.
+- `llmp` (`~/projects/llmp`) — input since r24: `llmp usage-summary --json`
+  (`--usage-summary`) derives --ctx and --objective
+  (ctx percentiles → `--ctx` target, prefill/decode share → objective
+  weights, peak parallel conversations → slot count). Not a v0 dependency.
 - `engine-comparison/bench.py` — telemetry-parsing prior art (llama-server
   timings, OpenAI usage shapes); reuse its parsing approach, not its code.
 
@@ -471,8 +472,13 @@ stems; spec candidates carry no `ceiling_tps` (unknown acceptance).
   with engine probe, calibration tri-state (r15); probe hardening +
   "not benchmarked" label + terminal command print (r16, see stages
   3/5 above).
-- **v3** — llmp-driven objective: real context distribution → ctx target;
-  prefill/decode balance → objective weights; results.jsonl becomes the
-  collection-wide record format (see NOTES.md, Interface section).
-  **Deferred** — llmp deepening is being pursued separately; not a
-  moe-picker dependency until then.
+- **v3** — llmp-driven objective: consumes `llmp usage-summary --json`
+  (ctx percentiles → ctx target; prefill/decode share → objective
+  weights; peak concurrent requests → slot count). No shared record
+  format — envelope conventions only (see NOTES.md, Interface section).
+  **Part 1 delivered (r24):** `--usage-summary` derives `--ctx`
+  (ctx_need_tokens percentile) and `--objective` (prefill_share bands)
+  when not explicit; recorded in the header; fallback intact. **Part 2
+  pending:** `-np` from `peak_concurrent_requests` — verify the
+  engine's `-c`/`-np` KV semantics against the source first (per-slot
+  vs shared pool changes the KV byte math).

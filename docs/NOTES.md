@@ -92,15 +92,25 @@ the Stage 2 resident formula had k / L−k swapped.
 ## Interface (contract with llmp)
 
 llmp (`~/projects/llmp`) is the *passive observation* project; this picker
-is the *active probing* side of the bench collection. Planned hand-offs
-(not built; llmp's side is in `~/projects/llmp/docs/deepening.md`):
+is the *active probing* side of the bench collection. Hand-offs:
 
-1. **Objective inputs (v3).** llmp's real context-length distribution and
-   prefill/decode balance become the picker's `--ctx` target and objective
-   weights. llmp says *what to optimize for*; the picker optimizes.
-2. **Shared record format (candidate).** llmp's JSONL as the collection-wide
-   results format, so passive sessions and active benches live in one
-   history.
+1. **Objective inputs (v3) — a derived artifact, not report parsing.**
+   `llmp usage-summary --json` → versioned
+   `{model, ctx_percentiles {p50,p90,p99,max}, prefill_share,
+   decode_share, peak_parallel_conversations}`. The picker consumes three
+   numbers: ctx target, objective weights, slot count. llmp says *what to
+   optimize for*; the picker optimizes.
+   **Part 1 delivered (r24):** `--usage-summary FILE` derives `--ctx`
+   (ctx_need_tokens percentile, default p90) and `--objective`
+   (prefill_share bands) when not given explicitly; see the v3 log below.
+   **Part 2 pending:** `-np` from `peak_concurrent_requests` — needs the
+   engine's `-c`/`-np` KV semantics verified against the source first.
+2. **Shared conventions, not a shared format.** Full recordings contain
+   user content; bench results do not — different privacy profiles, so
+   no unified record format. Adopt the envelope conventions from llmp's
+   `format.md` (versioned JSONL, `{value, source}` measured values,
+   null-means-not-measured, canonical hashing); optionally a common
+   `kind` discriminator if one history file is ever wanted.
 
 The picker consumes llmp data if present; it must work without it — v0–v2
 run on a default objective (decode-dominant), labelled in the report as a
@@ -579,3 +589,44 @@ empty_base_fallback; the bench itself still uses the user's prompt —
 an empty warmup could never fill the batch anyway), and the growth
 loop breaks when the token count stalls. Three regression tests; 298
 tests total.
+
+## v3 part 1 (r24) — llmp usage-summary inputs, validation log
+
+llmp 0.2.0 (`usage-summary`) went live; the picker now consumes its
+derived artifact. Design: new module `src/moe_pick/usage.py`; cli flags
+`--usage-summary FILE`, `--usage-model NAME`, `--ctx-percentile`
+(default p90); `--ctx` optional, `--objective` resolution
+explicit > llmp-derived > default. Header records `ctx_source`,
+`objective_source`, and a `usage_summary` block (model, requests,
+window, ctx_need_tokens, prefill_share, peak_parallel_conversations,
+peak_concurrent_requests, plus the derivations). Report labels derived
+values as derived; the "guess" label now applies only to the underived
+default objective.
+
+Derivation rules: ctx = ctx_need_tokens[percentile] ceil to 1024,
+floored at n_predict+1024 (the bench completion must fit); objective
+bands: prefill_share <= 0.25 -> decode, < 0.5 -> balanced, >= 0.5 ->
+prefill (judgement call, recorded in the header next to the share).
+Guard: a derived prefill objective without --prefill-file fails loudly
+(the prefill objective reads phase=="prefill" probes; without them
+every candidate is excluded and the front would be empty). A
+summary/--model name mismatch prints a note (alias vs path is
+legitimate) — both names are in the header.
+
+Live validation (real llmp fixtures, fit-only on Sage):
+- soak fixture (real Sage-A1.5 35B MoE recording, 191 requests, three
+  agents): p90 ctx_need 1473 -> ctx 2048; prefill_share 0.612 ->
+  objective prefill -> guard fired without --prefill-file (clean error);
+  with --prefill-file the run completed and the header/report record
+  both derivations; explicit --objective decode overrode the derivation
+  (objective_source "flag").
+- parallel fixture (2 models): without --usage-model a clean error
+  listing the available names; with --usage-model gemma: p90 763 ->
+  ctx 1088 (the n_predict+1024 floor bound over the rounded 1024),
+  prefill_share 0.056 -> decode.
+- model-name mismatch note printed in both (fixture paths/aliases vs
+  the local --model path).
+
+Tests: 327 (was 298) — new tests/test_usage.py (20) + TestUsageSummary
+cli interaction tests (9). peak_concurrent_requests is recorded in the
+header but NOT yet applied to -np (part 2).

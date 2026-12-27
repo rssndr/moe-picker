@@ -22,6 +22,8 @@ from .ceiling import annotate_candidate, active_bytes, should_prune
 from .bench import (Server, ClockSampler, make_order, run_candidate, BenchError,
                     BENCH_N_PREDICT, BENCH_PROMPT, parse_timings)
 from .report import write_report_and_recommend, ReportError
+from .usage import (CTX_PERCENTILES, UsageError, derive_ctx, derive_objective,
+                    load_usage_summary, select_model)
 
 OBJECTIVES = ("decode", "balanced", "prefill", "load")
 
@@ -405,7 +407,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vram-reserve-mb", type=int, default=512, metavar="MB",
                    help="reserve subtracted from the auto-detected VRAM total "
                         "(default: 512 MB; ignored with explicit --vram-cap)")
-    p.add_argument("--ctx", type=int, required=True, help="context length (-c)")
+    p.add_argument("--ctx", type=int, default=None,
+                   help="context length (-c); required unless --usage-summary "
+                        "derives it (v3)")
+    p.add_argument("--usage-summary", default=None, metavar="FILE",
+                   help="llmp usage-summary --json artifact: derives --ctx and "
+                        "--objective when not given explicitly (v3, r24)")
+    p.add_argument("--usage-model", default=None, metavar="NAME",
+                   help="model name inside the usage summary (required when it "
+                        "records several models)")
+    p.add_argument("--ctx-percentile", default="p90", choices=CTX_PERCENTILES,
+                   help="ctx_need_tokens percentile for the derived --ctx "
+                        "(default: p90)")
     p.add_argument("--engine-bin", default="llama-server",
                    help="llama-server binary or the dir containing it")
     p.add_argument("--ub", default="1024 2048 4096", help="space-separated ub grid")
@@ -440,7 +453,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="minimum stem size for --cpu-tensors detection "
                         "(default: 512 MB)")
     p.add_argument("--port", type=int, default=8181)
-    p.add_argument("--objective", default="decode", choices=OBJECTIVES)
+    p.add_argument("--objective", default=None, choices=OBJECTIVES,
+                   help="Pareto objective; default: decode (labelled a guess) "
+                        "unless derived from --usage-summary")
     p.add_argument("--margin-mb", type=int, default=512, help="VRAM safety margin (incl. compute buf)")
     p.add_argument("--order", default="interleaved",
                    choices=("interleaved", "sequential", "random"))
@@ -779,6 +794,73 @@ def main(argv=None) -> int:
         print(f"moe-pick: ingest failed: {e}", file=sys.stderr)
         return 2
 
+    n_predict = args.n_predict if args.n_predict is not None else BENCH_N_PREDICT
+
+    # --- v3 (r24): llmp usage-summary derived inputs ---
+    # Explicit flags always win; without a summary everything behaves as
+    # before (the default objective stays labelled a guess in the report).
+    # Every derivation is recorded in the run header.
+    usage_info = None
+    ctx_source = "flag"
+    objective_source = "flag"
+    if args.usage_summary:
+        try:
+            summary = load_usage_summary(args.usage_summary)
+            entry = select_model(summary, args.usage_model)
+            usage_info = {
+                "path": args.usage_summary, "v": summary.get("v"),
+                "model": entry.get("model"), "requests": entry.get("requests"),
+                "window": summary.get("window"),
+                "ctx_need_tokens": entry.get("ctx_need_tokens"),
+                "prefill_share": entry.get("prefill_share"),
+                "peak_parallel_conversations":
+                    entry.get("peak_parallel_conversations"),
+                "peak_concurrent_requests": entry.get("peak_concurrent_requests"),
+            }
+            if entry.get("model") != args.model:
+                # Names legitimately differ (server alias vs GGUF path) —
+                # say so rather than silently deriving from another
+                # model's workload; both are recorded in the header.
+                print(f"moe-pick: note: usage summary model "
+                      f"{entry.get('model')!r} differs from --model "
+                      f"{args.model!r} — deriving from the summary's "
+                      f"workload", file=sys.stderr)
+            if args.ctx is None:
+                args.ctx, usage_info["ctx_derivation"] = derive_ctx(
+                    entry, args.ctx_percentile, n_predict)
+                ctx_source = "llmp"
+                print(f"moe-pick: ctx {args.ctx} derived from usage summary "
+                      f"({args.ctx_percentile} ctx_need_tokens = "
+                      f"{usage_info['ctx_derivation']['raw_tokens']} tokens)",
+                      file=sys.stderr)
+            if args.objective is None:
+                obj, usage_info["objective_derivation"] = derive_objective(entry)
+                if obj is not None:
+                    args.objective = obj
+                    objective_source = "llmp"
+                    print(f"moe-pick: objective {obj!r} derived from usage "
+                          f"summary (prefill_share "
+                          f"{entry.get('prefill_share'):.3f})", file=sys.stderr)
+        except UsageError as e:
+            print(f"moe-pick: usage summary error: {e}", file=sys.stderr)
+            return 2
+    if args.ctx is None:
+        print("moe-pick: error: --ctx is required unless --usage-summary "
+              "derives it", file=sys.stderr)
+        return 2
+    if args.objective is None:
+        args.objective = "decode"
+        objective_source = "default"
+    # The prefill objective reads prefill_tps from phase=="prefill" probe
+    # records (--prefill-file); without them every candidate is excluded
+    # from the front — fail loudly instead of producing an empty report.
+    if (objective_source == "llmp" and args.objective == "prefill"
+            and not args.prefill_file):
+        print("moe-pick: error: objective 'prefill' derived from the usage "
+              "summary needs --prefill-file (prefill probes); pass "
+              "--prefill-file or an explicit --objective", file=sys.stderr)
+        return 2
+
     ub_grid = [int(x) for x in args.ub.split()]
     kv_grid = args.kv.split()
     spec_grid_source = "explicit"
@@ -812,7 +894,6 @@ def main(argv=None) -> int:
         print(f"moe-pick: placement failed: {e}", file=sys.stderr)
         return 2
 
-    n_predict = args.n_predict if args.n_predict is not None else BENCH_N_PREDICT
     extra_flags = shlex.split(args.extra_flags)
     # Sampling protocol (r20, external review point 6): one protocol for
     # ALL candidates in a run so off-vs-spec comparisons stay valid.
@@ -1032,7 +1113,9 @@ def main(argv=None) -> int:
                    "version": _engine_version(engine_bin),
                    "draft_cache_type_flags": draft_ct_flags},
         "machine": machine,
-        "objective": args.objective, "ctx": args.ctx,
+        "objective": args.objective, "objective_source": objective_source,
+        "ctx": args.ctx, "ctx_source": ctx_source,
+        "usage_summary": usage_info,
         "vram_cap_mb": vram_cap, "vram_cap_source": vram_cap_source,
         "vram_total_mb": vram_total_mb, "vram_used_mb": vram_used_mb,
         "vram_free_mb": vram_free_mb,

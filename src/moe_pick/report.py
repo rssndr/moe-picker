@@ -266,9 +266,14 @@ def _flags_cell(candidate, stats=None):
     return cell
 
 
-def _objective_label(objective):
-    if objective == DEFAULT_OBJECTIVE:
+def _objective_label(objective, source=None):
+    # r24: the guess label applies only to the underived default — an
+    # objective derived from an llmp usage summary (or chosen explicitly)
+    # is not a guess even when it is "decode".
+    if objective == DEFAULT_OBJECTIVE and source in (None, "default"):
         return f"{objective} (default — **guess**: v0 default, not derived from real usage)"
+    if source == "llmp":
+        return f"{objective} (derived from llmp usage summary)"
     return objective
 
 
@@ -350,8 +355,11 @@ def write_report_and_recommend(results_path: str, out_md: str,
         L.append(f"- Model identity: `{json.dumps(identity)}`")
     L.append(f"- Engine: `{engine.get('bin')}` (commit `{engine.get('commit')}`)")
     L.append(f"- Machine: `{json.dumps(run.get('machine') or {})}`")
-    L.append(f"- Objective: {_objective_label(objective)}")
-    L.append(f"- Context (-c): {run.get('ctx')}")
+    L.append(f"- Objective: {_objective_label(objective, run.get('objective_source'))}")
+    ctx_line = f"- Context (-c): {run.get('ctx')}"
+    if run.get("ctx_source") == "llmp":
+        ctx_line += " (derived from llmp usage summary)"
+    L.append(ctx_line)
     cap_line = f"- VRAM cap: {run.get('vram_cap_mb')} MB"
     cap_src = run.get("vram_cap_source")
     if cap_src == "auto":

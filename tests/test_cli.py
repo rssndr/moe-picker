@@ -1289,6 +1289,147 @@ class TestCliFitOnly(unittest.TestCase):
 
 
 
+class TestUsageSummary(unittest.TestCase):
+    """v3 part 1 (r24): --usage-summary derives --ctx and --objective from
+    an llmp usage-summary artifact; explicit flags always win; every
+    derivation is recorded in the run header; the no-summary fallback is
+    unchanged."""
+
+    def setUp(self):
+        patcher = mock.patch.object(cli, "_engine_supports_draft_cache_type",
+                                    return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _write_summary(self, models):
+        f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        json.dump({"v": 1, "window": {"start_ms": 1, "end_ms": 2},
+                   "models": models}, f)
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def _entry(self, **kw):
+        base = {"model": "sage", "requests": 10,
+                "ctx_need_tokens": {"p50": 3000, "p90": 4000, "p99": 5000,
+                                    "max": 6000, "source": "server"},
+                "prefill_share": 0.1,
+                "peak_parallel_conversations": 1,
+                "peak_concurrent_requests": 2}
+        base.update(kw)
+        return base
+
+    def _run(self, extra_args):
+        from contextlib import redirect_stderr
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["--model", "/fake/model.gguf", "--vram-cap", "8192",
+                "--ub", "1024", "--kv", "q8_0", "--out-dir", tmp.name,
+                "--fit-only"] + extra_args
+        err = io.StringIO()
+        with mock.patch.object(cli, "load_model",
+                               return_value=_synthetic_model()), \
+             mock.patch.object(cli, "_engine_commit", return_value="abc"), \
+             mock.patch.object(cli, "_engine_version", return_value="v"), \
+             mock.patch.object(cli, "_machine_snapshot", return_value=None), \
+             redirect_stderr(err):
+            rc = cli.main(argv)
+        header = None
+        results = os.path.join(tmp.name, "results.jsonl")
+        if os.path.exists(results):
+            with open(results) as f:
+                header = json.loads(f.readline())
+        report = ""
+        rp = os.path.join(tmp.name, "report.md")
+        if os.path.exists(rp):
+            with open(rp) as f:
+                report = f.read()
+        return rc, header, err.getvalue(), report
+
+    def test_derives_ctx_and_objective(self):
+        path = self._write_summary([self._entry()])
+        rc, header, err, report = self._run(["--usage-summary", path])
+        self.assertEqual(rc, 0)
+        # p90 = 4000 -> 4096; prefill_share 0.1 -> decode
+        self.assertEqual(header["ctx"], 4096)
+        self.assertEqual(header["ctx_source"], "llmp")
+        self.assertEqual(header["objective"], "decode")
+        self.assertEqual(header["objective_source"], "llmp")
+        us = header["usage_summary"]
+        self.assertEqual(us["model"], "sage")
+        self.assertEqual(us["ctx_derivation"]["raw_tokens"], 4000)
+        self.assertEqual(us["objective_derivation"]["derived"], "decode")
+        self.assertEqual(us["peak_concurrent_requests"], 2)
+        self.assertIn("derived from usage summary", err)
+        # a DERIVED decode is not labelled a guess
+        self.assertIn("derived from llmp usage summary", report)
+        self.assertNotIn("guess", report)
+
+    def test_explicit_ctx_wins(self):
+        path = self._write_summary([self._entry()])
+        rc, header, err, report = self._run(
+            ["--usage-summary", path, "--ctx", "8192"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(header["ctx"], 8192)
+        self.assertEqual(header["ctx_source"], "flag")
+        self.assertIsNotNone(header["usage_summary"])  # still recorded
+
+    def test_explicit_objective_wins(self):
+        path = self._write_summary([self._entry(prefill_share=0.9)])
+        rc, header, err, report = self._run(
+            ["--usage-summary", path, "--ctx", "4096", "--objective", "load"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(header["objective"], "load")
+        self.assertEqual(header["objective_source"], "flag")
+
+    def test_ctx_required_without_summary(self):
+        rc, header, err, report = self._run([])
+        self.assertEqual(rc, 2)
+        self.assertIn("--ctx is required", err)
+
+    def test_multiple_models_require_usage_model(self):
+        path = self._write_summary([self._entry(model="a"),
+                                    self._entry(model="b")])
+        rc, header, err, report = self._run(["--usage-summary", path])
+        self.assertEqual(rc, 2)
+        self.assertIn("--usage-model", err)
+
+    def test_usage_model_selects(self):
+        path = self._write_summary([self._entry(model="a"),
+                                    self._entry(model="b", prefill_share=0.3)])
+        rc, header, err, report = self._run(
+            ["--usage-summary", path, "--usage-model", "b"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(header["usage_summary"]["model"], "b")
+        self.assertEqual(header["objective"], "balanced")
+
+    def test_derived_prefill_needs_prefill_file(self):
+        path = self._write_summary([self._entry(prefill_share=0.9)])
+        rc, header, err, report = self._run(["--usage-summary", path])
+        self.assertEqual(rc, 2)
+        self.assertIn("--prefill-file", err)
+
+    def test_derived_prefill_with_prefill_file(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt",
+                                         delete=False) as f:
+            f.write("long prefill probe text " * 100)
+            pf = f.name
+        self.addCleanup(os.unlink, pf)
+        path = self._write_summary([self._entry(prefill_share=0.9)])
+        rc, header, err, report = self._run(
+            ["--usage-summary", path, "--prefill-file", pf])
+        self.assertEqual(rc, 0)
+        self.assertEqual(header["objective"], "prefill")
+        self.assertEqual(header["objective_source"], "llmp")
+
+    def test_default_objective_still_labelled_guess(self):
+        rc, header, err, report = self._run(["--ctx", "4096"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(header["objective_source"], "default")
+        self.assertIsNone(header["usage_summary"])
+        self.assertIn("guess", report)
+
+
 if __name__ == "__main__":
     unittest.main()
 

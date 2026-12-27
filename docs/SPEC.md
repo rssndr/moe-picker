@@ -5,6 +5,24 @@ Build contract, originally written for v0's four parallel coding tasks
 r19. Design spec: `ARCHITECTURE.md` (same folder, see Phasing).
 
 Revision history:
+- r24 (v3 part 1 — llmp usage-summary inputs): new module
+  `src/moe_pick/usage.py` consumes `llmp usage-summary --json`
+  (llmp design §13–14): `load_usage_summary` (versioned envelope, null
+  = not-measured), `select_model` (single model auto; several require
+  --usage-model, fail loudly), `derive_ctx` (ctx_need_tokens percentile
+  -> --ctx, ceil to 1024, floored at n_predict+1024 so the bench
+  completion fits), `derive_objective` (prefill_share bands: <=0.25
+  decode, <0.5 balanced, >=0.5 prefill). cli: `--ctx` optional;
+  `--usage-summary FILE`, `--usage-model NAME`, `--ctx-percentile`;
+  `--objective` default None -> explicit > llmp-derived > "decode"
+  default. Header records ctx_source / objective_source / usage_summary
+  (incl. peak_concurrent_requests, recorded but NOT yet applied to
+  -np — part 2). A derived prefill objective without --prefill-file
+  fails loudly (all candidates would be excluded). report: the "guess"
+  label applies only to the underived default objective; llmp-derived
+  objectives and ctx are labelled as derived. A model-name mismatch
+  between summary and --model prints a note (alias vs path is
+  legitimate). Works without a summary — fallback unchanged.
 - r23 (review round 4): (1) THREE-PROBE verified calibration — each
   probe is the MEDIAN of 3 measured runs (`_run_bw_probe` returns the
   runs list); `calibrate_bw_ram` runs up to two extra probes (low +
