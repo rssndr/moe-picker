@@ -17,13 +17,13 @@ import time
 
 from .gguf import load_model, ModelError
 from .placement import (enumerate_candidates, find_cpu_tensor_stems,
-                       indexer_bytes, kv_bytes, PlacementError)
+                       indexer_bytes, kv_bytes, slot_ctx, PlacementError)
 from .ceiling import annotate_candidate, active_bytes, should_prune
 from .bench import (Server, ClockSampler, make_order, run_candidate, BenchError,
                     BENCH_N_PREDICT, BENCH_PROMPT, parse_timings)
 from .report import write_report_and_recommend, ReportError
-from .usage import (CTX_PERCENTILES, UsageError, derive_ctx, derive_objective,
-                    load_usage_summary, select_model)
+from .usage import (CTX_PERCENTILES, UsageError, derive_ctx, derive_np,
+                    derive_objective, load_usage_summary, select_model)
 
 OBJECTIVES = ("decode", "balanced", "prefill", "load")
 
@@ -371,12 +371,14 @@ def calibrate_bw_ram(engine_bin: str, model: dict, port: int, base_flags: list[s
 
 
 def _probe_kv_overflows(candidates: list[dict], model: dict, ctx: int,
-                        kv_type: str, margin_mb: int) -> bool:
+                        kv_type: str, margin_mb: int, np: int = 1) -> bool:
     """True when the calibration probe's KV cache exceeds VRAM headroom.
 
     Uses the most-offloaded full-k candidate's resident bytes (i.e. with
     any -ot stem variants applied) plus the probe's KV size against the
     cap minus margin. When True the probe must run with -nkvo.
+    r25: with np slots the context cache is np * bytes(slot_ctx) —
+    engine-verified slot_ctx() semantics.
     """
     L = model["block_count"]
     full_k = [c for c in candidates if c.get("ncmoe") == L]
@@ -385,7 +387,9 @@ def _probe_kv_overflows(candidates: list[dict], model: dict, ctx: int,
     resident = min(c["resident_bytes"] for c in full_k)
     cap_bytes = full_k[0]["vram_cap_bytes"]
     # context cache = KV + QSA indexer (r17); both move with -nkvo
-    cache = kv_bytes(model, ctx, kv_type) + indexer_bytes(model, ctx, kv_type)
+    seq = slot_ctx(ctx, np)
+    cache = np * (kv_bytes(model, seq, kv_type)
+                  + indexer_bytes(model, seq, kv_type))
     return resident + cache + margin_mb * 1024 ** 2 > cap_bytes
 
 
@@ -419,6 +423,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ctx-percentile", default="p90", choices=CTX_PERCENTILES,
                    help="ctx_need_tokens percentile for the derived --ctx "
                         "(default: p90)")
+    p.add_argument("--np", type=int, default=None, metavar="N",
+                   help="server slots (-np); default: 1, or derived from the "
+                        "usage summary's peak_concurrent_requests (v3 part 2)")
     p.add_argument("--engine-bin", default="llama-server",
                    help="llama-server binary or the dir containing it")
     p.add_argument("--ub", default="1024 2048 4096", help="space-separated ub grid")
@@ -796,13 +803,22 @@ def main(argv=None) -> int:
 
     n_predict = args.n_predict if args.n_predict is not None else BENCH_N_PREDICT
 
-    # --- v3 (r24): llmp usage-summary derived inputs ---
+    # --- v3 (r24/r25): llmp usage-summary derived inputs ---
     # Explicit flags always win; without a summary everything behaves as
     # before (the default objective stays labelled a guess in the report).
-    # Every derivation is recorded in the run header.
+    # Every derivation is recorded in the run header. np is resolved
+    # FIRST: with np slots each slot gets ctx/np tokens (engine-verified
+    # slot_ctx()), so a derived ctx must be per_slot * np or requests
+    # would be truncated.
     usage_info = None
     ctx_source = "flag"
     objective_source = "flag"
+    np_source = "flag"
+    if args.np is not None and args.np < 1:
+        print(f"moe-pick: error: --np must be >= 1, got {args.np}",
+              file=sys.stderr)
+        return 2
+    np = args.np if args.np is not None else 1
     if args.usage_summary:
         try:
             summary = load_usage_summary(args.usage_summary)
@@ -825,14 +841,36 @@ def main(argv=None) -> int:
                       f"{entry.get('model')!r} differs from --model "
                       f"{args.model!r} — deriving from the summary's "
                       f"workload", file=sys.stderr)
+            if args.np is None:
+                derived_np, usage_info["np_derivation"] = derive_np(entry)
+                if derived_np is not None:
+                    np = derived_np
+                    np_source = "llmp"
+                    print(f"moe-pick: -np {np} derived from usage summary "
+                          f"(peak_concurrent_requests "
+                          f"{entry.get('peak_concurrent_requests')})",
+                          file=sys.stderr)
             if args.ctx is None:
                 args.ctx, usage_info["ctx_derivation"] = derive_ctx(
-                    entry, args.ctx_percentile, n_predict)
+                    entry, args.ctx_percentile, n_predict, np)
                 ctx_source = "llmp"
+                d = usage_info["ctx_derivation"]
                 print(f"moe-pick: ctx {args.ctx} derived from usage summary "
                       f"({args.ctx_percentile} ctx_need_tokens = "
-                      f"{usage_info['ctx_derivation']['raw_tokens']} tokens)",
-                      file=sys.stderr)
+                      f"{d['raw_tokens']} tokens per request x {np} slots = "
+                      f"{d['per_slot']} per slot)", file=sys.stderr)
+            elif np > 1:
+                # Explicit ctx with multiple slots: each slot gets
+                # slot_ctx(ctx, np) tokens — warn when that truncates
+                # the recorded workload.
+                need = (entry.get("ctx_need_tokens") or {}).get(
+                    args.ctx_percentile)
+                sc = slot_ctx(args.ctx, np)
+                if isinstance(need, (int, float)) and sc < need:
+                    print(f"moe-pick: warning: --ctx {args.ctx} with -np {np} "
+                          f"gives each slot {sc} tokens, but the workload's "
+                          f"{args.ctx_percentile} need is {need} — raise "
+                          f"--ctx to at least {need * np}", file=sys.stderr)
             if args.objective is None:
                 obj, usage_info["objective_derivation"] = derive_objective(entry)
                 if obj is not None:
@@ -851,6 +889,9 @@ def main(argv=None) -> int:
     if args.objective is None:
         args.objective = "decode"
         objective_source = "default"
+    if args.np is None and np_source == "flag":
+        np_source = "default"
+    seq = slot_ctx(args.ctx, np)  # per-slot context (engine-verified)
     # The prefill objective reads prefill_tps from phase=="prefill" probe
     # records (--prefill-file); without them every candidate is excluded
     # from the front — fail loudly instead of producing an empty report.
@@ -889,7 +930,7 @@ def main(argv=None) -> int:
             spec_grid=spec_grid, kv_spill=args.kv_spill,
             cpu_tensors=args.cpu_tensors,
             cpu_tensor_min_bytes=args.cpu_tensor_min_mb * 1024 ** 2,
-            draft_cache_type_flags=draft_ct_flags)
+            draft_cache_type_flags=draft_ct_flags, np=np)
     except PlacementError as e:
         print(f"moe-pick: placement failed: {e}", file=sys.stderr)
         return 2
@@ -963,7 +1004,7 @@ def main(argv=None) -> int:
                         model, args.cpu_tensor_min_mb * 1024 ** 2):
                     ot_probe_flags += ["-ot", f"{stem['pattern']}=CPU"]
             probe_nkvo = _probe_kv_overflows(candidates, model, args.ctx,
-                                             kv_grid[0], args.margin_mb)
+                                             kv_grid[0], args.margin_mb, np)
             if probe_nkvo:
                 # Forcing the full KV cache into RAM can thrash when the
                 # model (mmap/page-cache) plus KV exceeds RAM — found live:
@@ -971,8 +1012,8 @@ def main(argv=None) -> int:
                 # bogus 1.8 GB/s (thrash) instead of failing. Guard: skip
                 # when model + KV would exceed 85% of RAM.
                 ram_total = _ram_total_bytes()
-                probe_kv = (kv_bytes(model, args.ctx, kv_grid[0])
-                            + indexer_bytes(model, args.ctx, kv_grid[0]))
+                probe_kv = np * (kv_bytes(model, seq, kv_grid[0])
+                                 + indexer_bytes(model, seq, kv_grid[0]))
                 ram_needed = model.get("size_bytes", 0) + probe_kv
                 if ram_total is None:
                     skip_reason = "RAM size unknown; -nkvo probe unsafe"
@@ -1018,7 +1059,8 @@ def main(argv=None) -> int:
                 # correction the user asked for.
                 bw_ram, calibration = calibrate_bw_ram(
                     engine_bin, model, args.port,
-                    ["-c", str(args.ctx), "-np", "1"] + batch_flags + extra_flags,
+                    ["-c", str(args.ctx), "-np", str(np)]
+                    + batch_flags + extra_flags,
                     kv_grid[0], n_predict,
                     os.path.join(logs_dir, "calibration.log"),
                     ot_flags=ot_probe_flags, nkvo=probe_nkvo,
@@ -1115,6 +1157,7 @@ def main(argv=None) -> int:
         "machine": machine,
         "objective": args.objective, "objective_source": objective_source,
         "ctx": args.ctx, "ctx_source": ctx_source,
+        "np": np, "np_source": np_source, "slot_ctx": seq,
         "usage_summary": usage_info,
         "vram_cap_mb": vram_cap, "vram_cap_source": vram_cap_source,
         "vram_total_mb": vram_total_mb, "vram_used_mb": vram_used_mb,
@@ -1165,13 +1208,15 @@ def main(argv=None) -> int:
     # actually allocated. Capped below ctx so the warmup itself fits.
     max_ub = max(ub_grid)
     warmup_base = prefill_prompt or bench_prompt
-    min_warmup_tokens = max(1, min(max_ub, args.ctx - 128))
-    max_warmup_tokens = max(min_warmup_tokens, args.ctx - 64)
+    # r25: the warmup completion runs on ONE slot — it must fit the
+    # per-slot context (seq), not the -c total
+    min_warmup_tokens = max(1, min(max_ub, seq - 128))
+    max_warmup_tokens = max(min_warmup_tokens, seq - 64)
 
     preflight = None
     if not args.fit_only and not args.no_preflight \
             and any(c["fits"] for c in candidates):
-        pf_base = (["-c", str(args.ctx), "-np", "1"] + batch_flags
+        pf_base = (["-c", str(args.ctx), "-np", str(np)] + batch_flags
                    + (["-nkvo"] if args.nkvo else []) + extra_flags)
         MiB = 1024 ** 2
 
@@ -1262,7 +1307,7 @@ def main(argv=None) -> int:
     if not args.fit_only and feasible:
         if args.limit is not None:
             feasible = feasible[: args.limit]
-        base_flags = (["-c", str(args.ctx), "-np", "1"] + batch_flags
+        base_flags = (["-c", str(args.ctx), "-np", str(np)] + batch_flags
                       + (["-nkvo"] if args.nkvo else []) + extra_flags)
         by_id = {c["id"]: c for c in candidates}
         plan = make_order([c["id"] for c in feasible], strategy=args.order,

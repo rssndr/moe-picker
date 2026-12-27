@@ -9,7 +9,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "src"))
 
-from moe_pick.usage import (CTX_PERCENTILES, UsageError, derive_ctx,
+from moe_pick.usage import (CTX_PERCENTILES, UsageError, derive_ctx, derive_np,
                             derive_objective, load_usage_summary, select_model)
 
 
@@ -141,6 +141,51 @@ class TestDeriveCtx(unittest.TestCase):
     def test_bad_percentile_name(self):
         with self.assertRaises(UsageError):
             derive_ctx(_entry(), "p999", 128)
+
+
+class TestDeriveCtxWithNp(unittest.TestCase):
+    """r25: with np slots the -c total must be per_slot * np (each slot
+    gets ctx/np tokens — engine-verified slot_ctx semantics)."""
+
+    def test_scales_total_by_np(self):
+        entry = _entry(ctx_need_tokens={"p50": 4000, "p90": 4000, "p99": 4000,
+                                        "max": 4000, "source": "server"})
+        total, info = derive_ctx(entry, "p90", n_predict=128, np=2)
+        self.assertEqual(info["per_slot"], 4096)
+        self.assertEqual(total, 4096 * 2)
+        self.assertEqual(info["np"], 2)
+        self.assertEqual(info["ctx"], total)
+
+    def test_np_one_unchanged(self):
+        entry = _entry(ctx_need_tokens={"p50": 4000, "p90": 4000, "p99": 4000,
+                                        "max": 4000, "source": "server"})
+        total, info = derive_ctx(entry, "p90", n_predict=128, np=1)
+        self.assertEqual(total, 4096)
+
+    def test_floor_is_per_slot(self):
+        # tiny need, np 4: floor binds per slot, then scales
+        entry = _entry(ctx_need_tokens={"p50": 10, "p90": 10, "p99": 10,
+                                        "max": 10})
+        total, info = derive_ctx(entry, "p90", n_predict=128, np=4)
+        self.assertEqual(info["per_slot"], 128 + 1024)
+        self.assertEqual(total, (128 + 1024) * 4)
+
+
+class TestDeriveNp(unittest.TestCase):
+    def test_valid_peak(self):
+        np, info = derive_np(_entry(peak_concurrent_requests=3))
+        self.assertEqual(np, 3)
+        self.assertEqual(info["derived"], 3)
+
+    def test_not_measured(self):
+        np, info = derive_np(_entry(peak_concurrent_requests=None))
+        self.assertIsNone(np)
+        self.assertIn("not measured", info["reason"])
+
+    def test_invalid(self):
+        for bad in (0, -1, 2.5, "2", True):
+            with self.assertRaises(UsageError):
+                derive_np(_entry(peak_concurrent_requests=bad))
 
 
 class TestDeriveObjective(unittest.TestCase):

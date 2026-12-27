@@ -214,15 +214,25 @@ def pareto_front(candidates: dict, measures: list[dict], objective: str) -> list
 
 
 def fmt_command(candidate: dict, *, model_path: str, engine_bin: str,
-                port: int, ctx: int, nkvo: bool = False) -> str:
+                port: int, ctx: int, np: int = 1,
+                batch_size: int | None = None, nkvo: bool = False) -> str:
     """Pasteable llama-server command line for a candidate.
 
-    Base flags (-m, --port, -c, -nkvo when True) plus the candidate's own
-    flags; arguments are shell-quoted via shlex so the result can be pasted
-    into a shell as-is. Note: -nkvo is the KV-offload lever (KV on CPU);
-    --cache-ram is the server prompt cache and is NOT emitted here.
+    Base flags (-m, --port, -c, -np when != 1, -b when the run used an
+    explicit batch size, -nkvo when True) plus the candidate's own flags;
+    arguments are shell-quoted via shlex so the result can be pasted into
+    a shell as-is. r25: -np and -b are emitted so the command reproduces
+    the benchmarked configuration (previously -np was always 1 and -b —
+    run-level since r18 — was silently dropped, so the pasted command
+    did not match what was measured). Note: -nkvo is the KV-offload
+    lever (KV on CPU); --cache-ram is the server prompt cache and is
+    NOT emitted here.
     """
     argv = [engine_bin, "-m", model_path, "--port", str(port), "-c", str(ctx)]
+    if np != 1:
+        argv += ["-np", str(np)]
+    if batch_size is not None:
+        argv += ["-b", str(batch_size)]
     argv.extend(candidate.get("flags") or [])
     if nkvo:
         argv.append("-nkvo")
@@ -464,7 +474,10 @@ def write_report_and_recommend(results_path: str, out_md: str,
         recommended_cmd = fmt_command(
             rec, model_path=str(model.get("path") or ""),
             engine_bin=str(engine.get("bin") or "llama-server"),
-            port=port, ctx=int(run.get("ctx") or 0), nkvo=nkvo)
+            port=port, ctx=int(run.get("ctx") or 0),
+            np=int(run.get("np") or 1),
+            batch_size=(run.get("bench") or {}).get("batch_size"),
+            nkvo=nkvo)
         L.append(recommended_cmd)
         L.append("```")
         L.append("")

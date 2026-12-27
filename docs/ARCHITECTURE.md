@@ -478,7 +478,9 @@ stems; spec candidates carry no `ceiling_tps` (unknown acceptance).
   format — envelope conventions only (see NOTES.md, Interface section).
   **Part 1 delivered (r24):** `--usage-summary` derives `--ctx`
   (ctx_need_tokens percentile) and `--objective` (prefill_share bands)
-  when not explicit; recorded in the header; fallback intact. **Part 2
-  pending:** `-np` from `peak_concurrent_requests` — verify the
-  engine's `-c`/`-np` KV semantics against the source first (per-slot
-  vs shared pool changes the KV byte math).
+  when not explicit; recorded in the header; fallback intact.
+  **Part 2 delivered (r25):** `--np` from `peak_concurrent_requests`;
+  engine `-c`/`-np` semantics verified against the source and live
+  (per-slot = pad256(floor(pad256(ctx)/np)), KV scales np ×
+  bytes(slot_ctx), draft context inherits); derived ctx = per-slot
+  need × np; truncation warning for explicit ctx + np. v3 complete.

@@ -237,6 +237,28 @@ def indexer_bytes(model: dict, ctx: int, kv_type: str,
     return n * per_layer
 
 
+def slot_ctx(ctx: int, np: int) -> int:
+    """Per-slot context the engine actually gives each of np slots.
+
+    Mirrors llama-context.cpp:394-411 (engine build a4e5552db, verified
+    empirically: -c 4096 -np 3 -> n_ctx_slot 1536; -c 1000 -np 3 ->
+    512): the -c value is padded UP to 256, divided by n_seq_max with
+    floor division, then padded UP to 256 again; the total KV pool
+    becomes slot_ctx * np tokens (can exceed -c by up to ~256*np).
+    Applies to explicit -np (kv_unified defaults to false then —
+    common/arg.cpp: "enabled if number of slots is auto"; the picker
+    always passes -np explicitly). The MTP draft context inherits the
+    same per-slot size (common/speculative.cpp: cparams.n_ctx =
+    llama_n_ctx(ctx_tgt), n_seq_max = n_parallel).
+
+    Raises PlacementError on np < 1.
+    """
+    if np < 1:
+        raise PlacementError(f"np must be >= 1, got {np}")
+    pad = lambda v: -(-v // 256) * 256  # GGML_PAD(v, 256): round up
+    return pad(pad(ctx) // np)
+
+
 def kv_bytes(model: dict, ctx: int, kv_type: str,
              n_layers: int | None = None) -> int:
     """KV cache bytes for the given context length and KV quant type.
@@ -477,7 +499,8 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                          kv_spill: bool = False,
                          cpu_tensors: bool = False,
                          cpu_tensor_min_bytes: int = 512 * 1024 ** 2,
-                         draft_cache_type_flags: bool = False) -> list[dict]:
+                         draft_cache_type_flags: bool = False,
+                         np: int = 1) -> list[dict]:
     """Enumerate the ncmoe × ub × KV (× spec) frontier per SPEC.md Interface 2.
 
     Emits every candidate (feasible or not) with canonical flags.
@@ -512,8 +535,13 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
     ctx + spec can OOM even when this budget says fits; bench records
     such failures honestly as error records).
 
-    Assumptions: single sequence (-np 1); compute buffer folded into
-    margin_mb.
+    Assumptions: compute buffer folded into margin_mb. np (v3 part 2,
+    r25): the server runs np slots with explicit -np (kv_unified=false,
+    engine-verified); each slot gets slot_ctx(ctx, np) tokens and the
+    context caches (main KV + indexer, and the MTP draft's own) scale
+    as np * bytes(slot_ctx) — see slot_ctx() for the verified engine
+    semantics. The per-request decode ceiling is NOT np-scaled (one
+    request reads only its own slot's cache).
 
     kv_spill (opt-in, v2.2): when a candidate fails ONLY because the KV
     cache overflows VRAM (resident + margin still fit), it is emitted as
@@ -591,13 +619,16 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
     cpu_stems = ([None] + find_cpu_tensor_stems(model, cpu_tensor_min_bytes)
                  if cpu_tensors else [None])
 
+    seq = slot_ctx(ctx, np)
     candidates = []
     cid = 0
     for k in range(L + 1):
         for ub in ub_grid:
             for kv_type in kv_grid:
-                kv = kv_bytes(model, ctx, kv_type)
-                idx = indexer_bytes(model, ctx, kv_type)
+                # r25: np slots, each with slot_ctx tokens — the engine
+                # allocates np * bytes(slot_ctx) for the context caches
+                kv = np * kv_bytes(model, seq, kv_type)
+                idx = np * indexer_bytes(model, seq, kv_type)
                 # main-context cache bytes (KV + QSA indexer); nkvo=True
                 # moves the whole context cache to CPU (-nkvo, probe-
                 # verified r17), excluded from the VRAM budget.
@@ -629,11 +660,11 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                         # (not overridden in common_base_params_to_speculative),
                         # so draft_vram stays 0 under nkvo.
                         draft_type = kv_type if draft_cache_type_flags else "f16"
-                        draft_kv = (kv_bytes(model, ctx, draft_type,
-                                             n_layers=n_draft_layers)
-                                    if variant != "off" else 0)
-                        draft_idx = (indexer_bytes(model, ctx, draft_type,
+                        draft_kv = (np * kv_bytes(model, seq, draft_type,
                                                    n_layers=n_draft_layers)
+                                    if variant != "off" else 0)
+                        draft_idx = (np * indexer_bytes(model, seq, draft_type,
+                                                        n_layers=n_draft_layers)
                                      if variant != "off" else 0)
                         draft_cache = draft_kv + draft_idx
                         draft_vram = 0 if nkvo else draft_cache
@@ -696,6 +727,8 @@ def enumerate_candidates(model: dict, *, vram_cap_mb: int, ctx: int,
                             "spec": variant,
                             "cpu_tensors": stem["stem"] if stem else None,
                             "ctx": ctx,
+                            "np": np,
+                            "slot_ctx": seq,
                             "fits": fits,
                             "resident_bytes": resident,
                             "kv_bytes": kv,

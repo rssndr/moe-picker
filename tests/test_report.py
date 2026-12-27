@@ -454,6 +454,25 @@ class TestFmtCommand(unittest.TestCase):
             self.assertNotIn("-nkvo", cmd)
             self.assertNotIn("--cache-ram", cmd)
 
+    def test_np_emitted_when_not_one(self):
+        cand = candidate(1, flags=["-ngl", "99"])
+        cmd = fmt_command(cand, model_path="/m.gguf", engine_bin="llama-server",
+                          port=8181, ctx=4096, np=2)
+        self.assertIn("-c 4096 -np 2", cmd)
+        # default np=1 stays omitted (engine default)
+        cmd1 = fmt_command(cand, model_path="/m.gguf", engine_bin="llama-server",
+                           port=8181, ctx=4096)
+        self.assertNotIn("-np", cmd1)
+
+    def test_batch_size_emitted_when_given(self):
+        cand = candidate(1, flags=["-ngl", "99", "-ub", "2048"])
+        cmd = fmt_command(cand, model_path="/m.gguf", engine_bin="llama-server",
+                          port=8181, ctx=4096, batch_size=4096)
+        self.assertIn("-b 4096", cmd)
+        cmd_none = fmt_command(cand, model_path="/m.gguf",
+                               engine_bin="llama-server", port=8181, ctx=4096)
+        self.assertNotIn(" -b ", cmd_none)
+
     def test_shell_quoting(self):
         cand = candidate(1, flags=["-ot", "blk.*.ffn_gate_exps.weight=CPU"])
         cmd = fmt_command(cand, model_path="/models/my model.gguf", engine_bin="llama-server",

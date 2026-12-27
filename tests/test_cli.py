@@ -1350,20 +1350,61 @@ class TestUsageSummary(unittest.TestCase):
         path = self._write_summary([self._entry()])
         rc, header, err, report = self._run(["--usage-summary", path])
         self.assertEqual(rc, 0)
-        # p90 = 4000 -> 4096; prefill_share 0.1 -> decode
-        self.assertEqual(header["ctx"], 4096)
+        # peak_concurrent_requests 2 -> -np 2; p90 = 4000 per request ->
+        # 4096 per slot -> -c total 8192; prefill_share 0.1 -> decode
+        self.assertEqual(header["np"], 2)
+        self.assertEqual(header["np_source"], "llmp")
+        self.assertEqual(header["slot_ctx"], 4096)
+        self.assertEqual(header["ctx"], 8192)
         self.assertEqual(header["ctx_source"], "llmp")
         self.assertEqual(header["objective"], "decode")
         self.assertEqual(header["objective_source"], "llmp")
         us = header["usage_summary"]
         self.assertEqual(us["model"], "sage")
+        self.assertEqual(us["np_derivation"]["derived"], 2)
         self.assertEqual(us["ctx_derivation"]["raw_tokens"], 4000)
+        self.assertEqual(us["ctx_derivation"]["per_slot"], 4096)
         self.assertEqual(us["objective_derivation"]["derived"], "decode")
-        self.assertEqual(us["peak_concurrent_requests"], 2)
         self.assertIn("derived from usage summary", err)
         # a DERIVED decode is not labelled a guess
         self.assertIn("derived from llmp usage summary", report)
         self.assertNotIn("guess", report)
+
+    def test_explicit_np_wins(self):
+        path = self._write_summary([self._entry()])
+        rc, header, err, report = self._run(
+            ["--usage-summary", path, "--np", "3"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(header["np"], 3)
+        self.assertEqual(header["np_source"], "flag")
+        # ctx still derived, now per_slot x 3
+        self.assertEqual(header["ctx"], 4096 * 3)
+        self.assertEqual(header["slot_ctx"], 4096)
+
+    def test_explicit_ctx_with_np_warns_when_slots_truncate(self):
+        # explicit --ctx 4096 with derived -np 2 -> 2048 per slot, but
+        # the workload's p90 need is 4000 -> loud warning
+        path = self._write_summary([self._entry()])
+        rc, header, err, report = self._run(
+            ["--usage-summary", path, "--ctx", "4096"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(header["ctx"], 4096)
+        self.assertEqual(header["ctx_source"], "flag")
+        self.assertEqual(header["slot_ctx"], 2048)
+        self.assertIn("warning", err)
+        self.assertIn("raise --ctx", err)
+
+    def test_np_default_without_summary(self):
+        rc, header, err, report = self._run(["--ctx", "4096"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(header["np"], 1)
+        self.assertEqual(header["np_source"], "default")
+        self.assertEqual(header["slot_ctx"], 4096)
+
+    def test_np_invalid(self):
+        rc, header, err, report = self._run(["--ctx", "4096", "--np", "0"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--np must be >= 1", err)
 
     def test_explicit_ctx_wins(self):
         path = self._write_summary([self._entry()])
@@ -1396,7 +1437,8 @@ class TestUsageSummary(unittest.TestCase):
 
     def test_usage_model_selects(self):
         path = self._write_summary([self._entry(model="a"),
-                                    self._entry(model="b", prefill_share=0.3)])
+                                    self._entry(model="b", prefill_share=0.3,
+                                                peak_concurrent_requests=1)])
         rc, header, err, report = self._run(
             ["--usage-summary", path, "--usage-model", "b"])
         self.assertEqual(rc, 0)

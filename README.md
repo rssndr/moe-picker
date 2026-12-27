@@ -70,16 +70,21 @@ moe-pick --model model.gguf --usage-summary summary.json
   ≤0.25 → decode, <0.5 → balanced, ≥0.5 → prefill. A derived `prefill`
   objective needs `--prefill-file` (prefill probes) — the picker says so
   instead of producing an empty report.
-- Explicit `--ctx` / `--objective` always win; every derivation is
-  recorded in the run header (`ctx_source`, `objective_source`,
-  `usage_summary`). Without a summary everything works as before and
-  the default objective stays labelled a guess. `peak_concurrent_requests`
-  is recorded for a future `-np` derivation (not yet applied).
+- `--np` ← `peak_concurrent_requests` (simultaneous in-flight
+  requests). Each slot gets ctx/np tokens (engine-verified), so a
+  derived `--ctx` is per-request need × np — and an explicit `--ctx`
+  with derived np warns loudly when the per-slot context would
+  truncate your workload.
+- Explicit `--ctx` / `--np` / `--objective` always win; every
+  derivation is recorded in the run header (`ctx_source`, `np_source`,
+  `objective_source`, `slot_ctx`, `usage_summary`). Without a summary
+  everything works as before and the default objective stays labelled
+  a guess.
 
 ## Usage
 
 ```bash
-moe-pick --model MODEL.gguf [--ctx CTX] \
+moe-pick --model MODEL.gguf [--ctx CTX] [--np N] \
   [--usage-summary FILE] [--usage-model NAME] [--ctx-percentile p90] \
   [--engine-bin DIR_OR_BINARY] [--vram-cap MB] [--vram-reserve-mb 512] \
   [--ub "1024 2048 4096"] [--kv "q8_0 q4_0"] [--margin-mb 512] \
@@ -189,9 +194,9 @@ to the terminal), `logs/` (per-candidate server stderr).
   protocol); runs before r20 used temperature 0, which inflated
   spec-decode speedups (draft acceptance is sampling-dependent — measured
   on Sage: +43% at temp 0 vs -3% at temp 1.0).
-- Not yet: `-np` slot count derived from llmp's
-  `peak_concurrent_requests` (v3 part 2 — needs the engine's `-c`/`-np`
-  KV semantics verified first). See `docs/ARCHITECTURE.md` Phasing.
+- Multi-request concurrency is not benchmarked (visits are single
+  requests; `-np` sizes capacity, measured t/s is per request). See
+  `docs/ARCHITECTURE.md` Phasing.
 
 ## Protocol honesty
 

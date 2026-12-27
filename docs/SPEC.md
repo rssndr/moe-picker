@@ -5,6 +5,25 @@ Build contract, originally written for v0's four parallel coding tasks
 r19. Design spec: `ARCHITECTURE.md` (same folder, see Phasing).
 
 Revision history:
+- r25 (v3 part 2 — -np from peak_concurrent_requests + recommended
+  command fix): engine semantics verified first (llama-context.cpp:
+  394-411 + live logs: explicit -np -> kv_unified=false; -c padded to
+  256, per-slot = pad256(floor(padded/np)), total pool = per-slot*np;
+  draft context inherits per-slot size, common/speculative.cpp).
+  placement: new `slot_ctx(ctx, np)` mirroring the engine;
+  enumerate_candidates gains np — main KV/indexer and MTP draft caches
+  scale as np * bytes(slot_ctx); candidates record np/slot_ctx. cli:
+  `--np N` flag; resolution explicit > llmp peak_concurrent_requests >
+  1 (np_source); derived ctx = per_slot * np (derive_ctx gains np);
+  explicit ctx + np>1 warns when per-slot context truncates the
+  workload; all server launches (bench/preflight/calibration) pass
+  -np N; warmup token bounds use the per-slot context; header records
+  np/np_source/slot_ctx. report: fmt_command emits -np (when != 1)
+  and -b (bench.batch_size) — fixes a pre-existing r18 gap where the
+  recommended command dropped the run-level -b and did not reproduce
+  the benchmarked configuration. The per-request decode ceiling is
+  deliberately NOT np-scaled (one request reads only its own slot's
+  cache).
 - r24 (v3 part 1 — llmp usage-summary inputs): new module
   `src/moe_pick/usage.py` consumes `llmp usage-summary --json`
   (llmp design §13–14): `load_usage_summary` (versioned envelope, null

@@ -91,14 +91,19 @@ def select_model(summary: dict, name: str | None) -> dict:
         f"no model named {name!r} in the usage summary; available: {available}")
 
 
-def derive_ctx(entry: dict, percentile: str, n_predict: int) -> tuple[int, dict]:
+def derive_ctx(entry: dict, percentile: str, n_predict: int,
+               np: int = 1) -> tuple[int, dict]:
     """Derive the --ctx target from ctx_need_tokens.
 
-    The percentile value rounded UP to the next 1024, floored at
-    n_predict + 1024 so the bench completion itself always fits.
-    Every adjustment is recorded in the returned info dict. Raises
-    UsageError when ctx_need_tokens is null (not measured) or the
-    percentile is missing/not a positive number.
+    The percentile value is the context ONE request occupies; with np
+    slots (r25) each slot gets ctx/np tokens (engine-verified:
+    slot_ctx()), so the -c total must be per_slot * np or requests
+    would be truncated. Per-slot value rounded UP to the next 1024,
+    floored at n_predict + 1024 so the bench completion itself always
+    fits; the returned -c is per_slot * np. Every adjustment is
+    recorded in the returned info dict. Raises UsageError when
+    ctx_need_tokens is null (not measured) or the percentile is
+    missing/not a positive number.
     """
     if percentile not in CTX_PERCENTILES:
         raise UsageError(
@@ -112,15 +117,38 @@ def derive_ctx(entry: dict, percentile: str, n_predict: int) -> tuple[int, dict]
     if not isinstance(raw, (int, float)) or isinstance(raw, bool) or raw <= 0:
         raise UsageError(
             f"ctx_need_tokens.{percentile} is not a positive number: {raw!r}")
-    ctx = -(-int(raw) // 1024) * 1024  # ceil to the next 1024
+    per_slot = -(-int(raw) // 1024) * 1024  # ceil to the next 1024
     info = {"percentile": percentile, "raw_tokens": raw,
-            "source": need.get("source"), "rounded_up_to": ctx}
+            "source": need.get("source"), "per_slot_rounded_up_to": per_slot,
+            "np": np}
     floor = n_predict + 1024  # the bench completion itself must fit
-    if ctx < floor:
-        ctx = floor
+    if per_slot < floor:
+        per_slot = floor
         info["floored_at"] = floor
-    info["ctx"] = ctx
-    return ctx, info
+    total = per_slot * np
+    info["per_slot"] = per_slot
+    info["ctx"] = total
+    return total, info
+
+
+def derive_np(entry: dict) -> tuple[int | None, dict]:
+    """Derive the -np slot count from peak_concurrent_requests (r25).
+
+    Returns (None, info) when not measured — the caller keeps its
+    default (1) and records why. Raises UsageError on a value that is
+    not a positive integer.
+    """
+    peak = entry.get("peak_concurrent_requests")
+    info = {"peak_concurrent_requests": peak}
+    if peak is None:
+        info["derived"] = None
+        info["reason"] = "peak_concurrent_requests not measured"
+        return None, info
+    if (not isinstance(peak, int) or isinstance(peak, bool) or peak < 1):
+        raise UsageError(
+            f"peak_concurrent_requests is not a positive integer: {peak!r}")
+    info["derived"] = peak
+    return peak, info
 
 
 def derive_objective(entry: dict) -> tuple[str | None, dict]:

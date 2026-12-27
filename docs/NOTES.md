@@ -103,8 +103,8 @@ is the *active probing* side of the bench collection. Hand-offs:
    **Part 1 delivered (r24):** `--usage-summary FILE` derives `--ctx`
    (ctx_need_tokens percentile, default p90) and `--objective`
    (prefill_share bands) when not given explicitly; see the v3 log below.
-   **Part 2 pending:** `-np` from `peak_concurrent_requests` — needs the
-   engine's `-c`/`-np` KV semantics verified against the source first.
+   **Part 2 delivered (r25):** `--np` from `peak_concurrent_requests`;
+   see the v3 part 2 log below.
 2. **Shared conventions, not a shared format.** Full recordings contain
    user content; bench results do not — different privacy profiles, so
    no unified record format. Adopt the envelope conventions from llmp's
@@ -630,3 +630,45 @@ Live validation (real llmp fixtures, fit-only on Sage):
 Tests: 327 (was 298) — new tests/test_usage.py (20) + TestUsageSummary
 cli interaction tests (9). peak_concurrent_requests is recorded in the
 header but NOT yet applied to -np (part 2).
+
+## v3 part 2 (r25) — -np from peak_concurrent_requests, validation log
+
+Engine semantics verified BEFORE touching the math (never guess):
+- Source: llama-context.cpp:394-411 — with explicit -np, kv_unified
+  defaults to false (common/arg.cpp: "enabled if number of slots is
+  auto"); -c is padded UP to 256, per-slot = pad256(floor(padded/np)),
+  and the total KV pool becomes per-slot * np (can exceed -c).
+  common/speculative.cpp: the MTP draft context sets
+  cparams.n_ctx = llama_n_ctx(ctx_tgt) with n_seq_max = n_parallel —
+  the draft cache scales the same way.
+- Live (build a4e5552db): -c 4096 -np 3 -> "n_slots = 3, n_ctx_slot =
+  1536"; -c 1000 -np 3 -> 512; -c 4096 -np 2 -> 2048. All match
+  slot_ctx() exactly.
+
+Implementation: placement.slot_ctx(ctx, np) mirrors the engine;
+enumerate_candidates(np=) scales main KV + indexer and the MTP draft
+caches as np * bytes(slot_ctx); candidates record np/slot_ctx. cli:
+--np flag, resolution explicit > llmp > 1; derive_ctx gains np (the
+-c total is per_slot * np — with np slots each slot gets ctx/np, so
+deriving ctx without multiplying would truncate requests); explicit
+ctx + np>1 warns when the per-slot context is below the workload's
+percentile need; all server launches pass -np N; pre-flight warmup
+bounds use the per-slot context. Header records np/np_source/slot_ctx.
+The per-request decode ceiling is deliberately NOT np-scaled (one
+request reads only its own slot's cache).
+
+Bug found live during validation: the recommended command dropped
+-np (always 1 before) AND -b (run-level since r18) — the pasted
+command did not reproduce the benchmarked configuration. fmt_command
+now emits -np (when != 1) and -b (bench.batch_size); verified by
+regenerating the report from a live run: command now carries
+"-c 4096 -np 2 -b 2048".
+
+Live validation: soak summary (peak_concurrent_requests 2) -> -np 2,
+ctx 4096 (2048/slot x 2); full bench run (limit 2) completed with all
+server logs showing "n_slots = 2, n_ctx_slot = 2048" (engine agrees
+with the picker's math); calibration solved (BW_ram 30.9, BW_vram
+123.9, fit error 1.23%); candidate kv_bytes cross-checked by hand
+(2 x 10880 B/token x 2048 = 44564480, exact).
+
+Tests: 344 (was 327).

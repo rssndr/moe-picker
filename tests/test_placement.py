@@ -1013,5 +1013,36 @@ class TestHybridAttentionR17(unittest.TestCase):
         self.assertEqual([s["stem"] for s in stems], [])
 
 
+class TestSlotCtx(unittest.TestCase):
+    """r25: slot_ctx mirrors the engine's per-slot context math
+    (llama-context.cpp:394-411; empirically verified on build a4e5552db:
+    -c 4096 -np 3 -> n_ctx_slot 1536; -c 1000 -np 3 -> 512)."""
+
+    def test_empirical_values(self):
+        from moe_pick.placement import slot_ctx
+        self.assertEqual(slot_ctx(4096, 3), 1536)   # live log: 1536
+        self.assertEqual(slot_ctx(1000, 3), 512)    # live log: 512
+
+    def test_np_one_pads_to_256(self):
+        from moe_pick.placement import slot_ctx
+        self.assertEqual(slot_ctx(32768, 1), 32768)
+        self.assertEqual(slot_ctx(1000, 1), 1024)   # pad256(1000)
+
+    def test_even_division(self):
+        from moe_pick.placement import slot_ctx
+        self.assertEqual(slot_ctx(4096, 2), 2048)
+        self.assertEqual(slot_ctx(4096, 4), 1024)
+
+    def test_padding_can_exceed_total(self):
+        # pad256(floor(4096/3)) = 1536 -> pool 4608 > 4096 (engine behavior)
+        from moe_pick.placement import slot_ctx
+        self.assertEqual(slot_ctx(4096, 3) * 3, 4608)
+
+    def test_invalid_np(self):
+        from moe_pick.placement import slot_ctx, PlacementError
+        with self.assertRaises(PlacementError):
+            slot_ctx(4096, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
